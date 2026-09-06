@@ -46,6 +46,14 @@ final class AXSweeper {
         /// descriptions are filtered against it.
         let live: Set<CGWindowID>
         let currentSpaceOnly: Bool
+        /// Every window id on the Space that is on screen, or `nil` when the
+        /// window server could not be asked.
+        ///
+        /// Accessibility describes only the active Space, so a window one
+        /// Desktop away is *omitted* rather than reported missing — see
+        /// `WindowSpaces`. This is what lets the sweep tell that omission from a
+        /// window that genuinely closed, and it is the only thing that can.
+        let onActiveSpaces: Set<CGWindowID>?
         let minimumWindowSide: CGFloat
         /// Windows already seen reporting `AXStandardWindow`, copied in because
         /// the engine owns the authoritative set and prunes it.
@@ -173,8 +181,33 @@ final class AXSweeper {
                     ) else { continue }
                     described.append(info)
                 }
-                lastWindowsByPID[app.pid] = described
-                results.append(contentsOf: described)
+                // Accessibility answered for the Space that is on screen and
+                // said nothing at all about the others, so anything it left out
+                // that is alive elsewhere is carried rather than treated as
+                // closed. Skipped when `currentSpaceOnly` is on, where dropping
+                // those windows is exactly what the setting asks for.
+                let carried: [WindowInfo]
+                if !input.currentSpaceOnly, let onActiveSpaces = input.onActiveSpaces {
+                    carried = Self.carried(described: described,
+                                           held: lastWindowsByPID[app.pid] ?? [],
+                                           live: input.live,
+                                           onActiveSpaces: onActiveSpaces)
+                } else {
+                    carried = []
+                }
+                // A carried window is a real window, so its application must not
+                // look windowless — that would draw a launcher beside windows it
+                // still owns, one Desktop away.
+                if !carried.isEmpty {
+                    sawWindow.insert(app.pid)
+                    Trace.debug(.engine, "\(app.name): carrying \(carried.count) from other "
+                        + "Spaces — \(carried.map { "\($0.id)" })")
+                }
+                Trace.debug(.engine, "\(app.name): ax offered \(elements.count), kept "
+                    + "\(described.count) — \(described.map { "\($0.id)" })")
+                let all = described + carried
+                lastWindowsByPID[app.pid] = all
+                results.append(contentsOf: all)
             } else {
                 // No answer. Almost always the timeout, since a regular
                 // application always has this attribute — so hold what it had
@@ -236,6 +269,36 @@ final class AXSweeper {
                       newlyStandard: newlyStandard, pidsWithWindows: sawWindow)
     }
 
+    /// Windows an application had, which this pass did not describe, and which
+    /// are alive on some Space that is not on screen.
+    ///
+    /// Accessibility omits a window on another Space exactly as it omits one that
+    /// closed, so something has to separate the two. `live` is the window
+    /// server's cross-Space id set — necessary, and on its own **not
+    /// sufficient**: an application that closed its last window with the red
+    /// button keeps layer-0 windows in `CGWindowList` for a while (measured on
+    /// ChatGPT: Accessibility said zero, the server still had five, one of them
+    /// 1280x668). Carrying on `live` alone would put those ghosts back on the
+    /// strip, which is the trap `pidsWithWindows` exists to avoid.
+    ///
+    /// `onActiveSpaces` is what makes it safe: such a ghost sits on the Space you
+    /// are looking at, so it is offered for description and refused, and only a
+    /// window somewhere you are *not* is carried. The residual case — closing a
+    /// window and then leaving its Desktop before the server lets go of it — is
+    /// bounded by the server's own id set and clears when the app quits.
+    ///
+    /// Lifted out of the sweep for the same reason `sorted` is: everything around
+    /// it needs a live Accessibility client and a real window server, and this is
+    /// the part that decides what the strip shows.
+    static func carried(described: [WindowInfo], held: [WindowInfo],
+                        live: Set<CGWindowID>, onActiveSpaces: Set<CGWindowID>) -> [WindowInfo] {
+        guard !held.isEmpty else { return [] }
+        let offered = Set(described.map(\.id))
+        return held.filter {
+            !offered.contains($0.id) && live.contains($0.id) && !onActiveSpaces.contains($0.id)
+        }
+    }
+
     /// The strip's default order, and a **total** one — see the note above.
     static func sorted(_ windows: [WindowInfo]) -> [WindowInfo] {
         windows.sorted {
@@ -259,7 +322,11 @@ final class AXSweeper {
     private func retained(pid: pid_t, live: Set<CGWindowID>) -> [WindowInfo] {
         guard let held = lastWindowsByPID[pid] else { return [] }
         let kept = held.filter { live.contains($0.id) }
-        if kept.count != held.count { lastWindowsByPID[pid] = kept }
+        if kept.count != held.count {
+            Trace.debug(.engine, "held pid \(pid): server dropped "
+                + "\(held.filter { !live.contains($0.id) }.map { "\($0.id) \($0.displayTitle.prefix(24))" })")
+            lastWindowsByPID[pid] = kept
+        }
         return kept
     }
 
@@ -270,7 +337,10 @@ final class AXSweeper {
         newlyStandard: inout Set<CGWindowID>,
         sawWindow: inout Set<pid_t>
     ) -> WindowInfo? {
-        guard let id = AX.windowID(of: element) else { return nil }
+        guard let id = AX.windowID(of: element) else {
+            Trace.debug(.engine, "drop \(app.name): element has no window id")
+            return nil
+        }
 
         let subrole: String? = AX.value(element, kAXSubroleAttribute)
         let isMinimized = AX.bool(element, kAXMinimizedAttribute)
@@ -304,7 +374,11 @@ final class AXSweeper {
         let isPutAway = isMinimized || isHiddenApp
         let dialogButRealWindow = isPutAway && !title.isEmpty
             && subrole == kAXDialogSubrole as String
-        guard isStandard || wasStandard || dialogButRealWindow else { return nil }
+        guard isStandard || wasStandard || dialogButRealWindow else {
+            Trace.debug(.engine, "drop \(app.name) \(id): subrole \(subrole ?? "nil"), "
+                + "minimized \(isMinimized), hidden \(isHiddenApp), title \"\(title.prefix(40))\"")
+            return nil
+        }
         if isStandard { newlyStandard.insert(id) }
 
         // Minimized windows leave the on-screen set but must still be listed —
@@ -324,6 +398,8 @@ final class AXSweeper {
         let size = AX.size(element)
         if !isMinimized, let size,
            size.width < input.minimumWindowSide || size.height < input.minimumWindowSide {
+            Trace.debug(.engine, "drop \(app.name) \(id): \(Int(size.width))x\(Int(size.height)) "
+                + "under \(Int(input.minimumWindowSide))pt, title \"\(title.prefix(40))\"")
             return nil
         }
 
@@ -333,6 +409,8 @@ final class AXSweeper {
         sawWindow.insert(app.pid)
 
         if input.currentSpaceOnly && !isMinimized && !isHiddenApp && !input.onScreen.contains(id) {
+            Trace.debug(.engine, "drop \(app.name) \(id): on another Space, "
+                + "title \"\(title.prefix(40))\"")
             return nil
         }
         let frame = size.flatMap { size in

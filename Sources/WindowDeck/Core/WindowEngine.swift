@@ -462,6 +462,11 @@ final class WindowEngine {
             onScreen: onScreen,
             live: live,
             currentSpaceOnly: currentSpaceOnly,
+            // Asked here, on the main thread, and handed over as a plain value —
+            // the sweep holds no window-server state of its own. Skipped
+            // entirely while the current-Space filter is on, where the answer
+            // would only ever be thrown away.
+            onActiveSpaces: currentSpaceOnly ? nil : WindowSpaces.onActiveSpaces(),
             minimumWindowSide: minimumWindowSide,
             standardWindowIDs: standardWindowIDs,
             ignoreBackoff: ignoreBackoff

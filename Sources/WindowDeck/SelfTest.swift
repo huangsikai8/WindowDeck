@@ -118,6 +118,7 @@ enum SelfTest {
         cyclingStartIndex()
         cyclingAppScope()
         sweepOrderIsTotal()
+        windowsElsewhereSurviveTheSweep()
         cyclingAcrossTwoGroups()
         cyclingScopedToCapsule()
         cyclingPersistence()
@@ -2853,6 +2854,58 @@ enum SelfTest {
     ///
     /// Asserted by feeding one set in two different orders: the same input in a
     /// different sequence is exactly what a raise produces.
+    /// Accessibility describes only the Space that is on screen, so a window
+    /// one Desktop away is omitted exactly as a closed one is. The sweep carries
+    /// it; the whole question is what it must refuse to carry.
+    private static func windowsElsewhereSurviveTheSweep() {
+        let here = WindowInfo.testInstance(id: 10, bundleID: "com.browser",
+                                           title: "Docs", pid: 1)
+        let elsewhere = WindowInfo.testInstance(id: 27458, bundleID: "com.browser",
+                                                title: "ChatGPT", pid: 1)
+        let held = [here, elsewhere]
+
+        // The reported case: standing on the Desktop, Accessibility offers only
+        // the Desktop window and says nothing about the fullscreen Space.
+        let carried = AXSweeper.carried(described: [here], held: held,
+                                        live: [10, 27458], onActiveSpaces: [10])
+        check("a window on another Space is carried rather than treated as closed",
+              carried.map(\.id) == [27458], "\(carried.map(\.id))")
+
+        // The trap on the other side. An application that closed its last window
+        // with the red button keeps layer-0 windows in the server's list, so
+        // `live` alone would put those ghosts back on the strip. Such a window is
+        // on the Space being looked at, which is what tells them apart.
+        let ghost = AXSweeper.carried(described: [here], held: held,
+                                      live: [10, 27458], onActiveSpaces: [10, 27458])
+        check("a window on the Space in front of you is not carried",
+              ghost.isEmpty, "\(ghost.map(\.id))")
+
+        // Genuinely gone: the window server has let go of the id.
+        let closed = AXSweeper.carried(described: [here], held: held,
+                                       live: [10], onActiveSpaces: [10])
+        check("a window the window server has dropped is not carried",
+              closed.isEmpty, "\(closed.map(\.id))")
+
+        // Never a duplicate of something Accessibility did describe.
+        let both = AXSweeper.carried(described: [here, elsewhere], held: held,
+                                     live: [10, 27458], onActiveSpaces: [10])
+        check("a window Accessibility described is not carried on top of itself",
+              both.isEmpty, "\(both.map(\.id))")
+
+        // The mirror of the reported case, which is the half that empties the
+        // whole strip: standing *in* the fullscreen Space, every other
+        // application answers with no windows at all.
+        let inFullscreen = AXSweeper.carried(described: [], held: held,
+                                             live: [10, 27458], onActiveSpaces: [27458])
+        check("an application reporting nothing keeps the windows it has elsewhere",
+              inFullscreen.map(\.id) == [10], "\(inFullscreen.map(\.id))")
+
+        // Nothing seen before, nothing to carry — the cold-start case.
+        check("an application with no history carries nothing",
+              AXSweeper.carried(described: [here], held: [],
+                                live: [10, 27458], onActiveSpaces: [10]).isEmpty)
+    }
+
     private static func sweepOrderIsTotal() {
         let twinA = WindowInfo.testInstance(id: 99, bundleID: "com.browser",
                                             title: "CV Optimization Review", pid: 1)

@@ -294,6 +294,7 @@ Sources/WindowDeck/
 │   ├── DeckGroup.swift       a capsule; membership, order, clusters, pins  + OrderRef
 │   ├── DeckItem.swift        what the strip draws: window | cluster | appStack | pinned | running
 │   ├── WindowCluster.swift   several windows behind one icon
+│   ├── WindowSpaces.swift    which windows are on the Space that is on screen (private CGS)
 │   ├── PreviewService.swift  ScreenCaptureKit captures, per-caller freshness, LRU caps
 │   ├── SwitcherController.swift  the hold-and-tap switcher state machine, both modes
 │   ├── SwitchEntry.swift     one thing ⌥Tab can switch to, and what committing it does
@@ -453,6 +454,47 @@ deliberately makes two queries for this reason.
 **`kAXFullScreen` is the only way to tell a zoomed window from a fullscreen one.** They are the same
 shape, and they need opposite behaviour: a zoomed window gets shortened to sit above the strip; a
 fullscreen one makes the strip hide. Never decide this by geometry.
+
+**Accessibility describes only the Space that is on screen, and it does not say so.**
+`kAXWindowsAttribute` does not fail, time out or return an error for a window one Desktop away — it
+simply **omits** it, which is byte-for-byte indistinguishable from the window having closed. Measured
+with one fullscreen Chrome Space beside one ordinary Desktop, two sweeps half a second apart, each
+completing in ~10ms so nothing was stuck:
+
+```
+02:58:53.495  Google Chrome: ax offered 8, kept 8 — [133,126,168,212,250,238,26201,143]
+02:58:53.987  Google Chrome: ax offered 4, kept 1 — [27458]
+```
+
+Two **disjoint** lists for one application. Standing in the fullscreen Space, all 22 other
+applications report **zero** windows, which is the `for 0 windows across 23 apps` line that recurs in
+the log — and, because an empty array is a *successful* answer, it used to overwrite
+`lastWindowsByPID` and wipe the retention cache the sweep keeps for exactly this kind of blindness.
+
+`currentSpaceOnly` could never have fixed it. That setting only ever **subtracts** from what
+Accessibility offered, and these windows were never offered — so turning it off looked like a setting
+being ignored. Reported as a fullscreen Chrome on another Desktop having no tile and no ⌥Tab entry.
+
+The sweep carries them itself: a window it described before, still in the window server's cross-Space
+id set, which Accessibility did not mention this pass. That much on its own walks straight into the
+ChatGPT trap below — the server keeps ghost layer-0 windows after a red-button close, so `live` alone
+would put those back on the strip. `WindowSpaces.onActiveSpaces()` is what separates them: a ghost sits
+on the Space you are **looking at**, so it is offered for description and refused, and only a window
+somewhere you are not is carried. `AXSweeper.carried` is lifted out of the sweep to be testable, the
+same move `sorted` documents, and `windowsElsewhereSurviveTheSweep` asserts both halves — A/B, dropping
+the Space test fails 2 checks and dropping the carry fails 2 different ones.
+
+Three things this must keep:
+
+* **`nil` is not the empty set.** `onActiveSpaces()` reports "could not answer" rather than an empty
+  result, because empty would make *every* window look elsewhere and pin the whole strip in place for
+  ever.
+* **One call per sweep, not one per window.** `CGSCopySpacesForWindows` answers per window and would
+  mean ~340 round trips a sweep; asking the Space for its windows is a single sub-millisecond call.
+* **It carries only what it has already seen.** Nothing can describe a window on a Space this process
+  has never visited — AX will not, and `kCGWindowName` needs Screen Recording, which the whole app is
+  built to avoid. So a cold start is blind to an unvisited Space and self-heals the first time you go
+  there. That is the honest floor, not an oversight.
 
 **`kAXRaiseAction` alone does not work across applications.** Measured: raising without activating
 left the frontmost window unchanged. Bringing another app's window forward requires activating the
@@ -2052,7 +2094,7 @@ an empty group showing nothing looks like a badge that failed to render.
 WINDOWDECK_SELFTEST=1 WINDOWDECK_STATE_DIR=/tmp/wdtest ./build/WindowDeck.app/Contents/MacOS/WindowDeck
 ```
 
-~1,038 checks, about a second, covering persistence (legacy files, the one-capsule migration, a changed
+~1,044 checks, about a second, covering persistence (legacy files, the one-capsule migration, a changed
 field type degrading rather than wiping the file, round-trips), ordering, restore matching, membership
 moves, capture of new windows, pruning, clustering, app stacks, switcher candidate ordering and scope,
 section building and layout. It **refuses to run without `WINDOWDECK_STATE_DIR`**, so it can never
@@ -2165,7 +2207,9 @@ the moment the movement was least obvious. Nothing animates now.
 - **Strip is main-display only.** It follows the focused app between screens rather than appearing on
   both.
 - **Cross-Space windows are hidden** by default (`currentSpaceOnly`). Turning it off lists everything
-  but a busy session has ~80 windows, which no single bar reads well.
+  but a busy session has ~80 windows, which no single bar reads well. With it off, a window on a Space
+  this process has not visited yet is still missing until you go there once — Accessibility will not
+  describe it and nothing else can, per the trap above.
 - **A window can only be in one capsule.** Filing it somewhere else moves it. The previous model
   allowed several and drew the window once per group; that is what the tie-break rules, the duplicate
   identities and a run of "it went to two groups at once" bugs were all about.
