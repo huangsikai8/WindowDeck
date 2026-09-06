@@ -3,16 +3,31 @@ import Carbon.HIToolbox
 
 /// Something a shortcut can trigger.
 ///
-/// Two actions, and both of them cycle windows. The group shortcuts — step to
-/// the next group, jump to group N — went with group switching itself: every
-/// group is on screen at once now, so there is nothing to switch to. Their
-/// storage keys are simply no longer recognised, which is how they drop out of
-/// an existing state file without any migration.
+/// Four of these cycle windows. The group shortcuts — step to the next group,
+/// jump to group N — went with group switching itself: every group is on
+/// screen at once now, so there is nothing to switch to. Their storage keys
+/// are simply no longer recognised, which is how they drop out of an existing
+/// state file without any migration.
+///
+/// `cycleAppWindows` and `cycleAppWindowsInOrder` cycle the same set of
+/// windows — the frontmost app's, within the capsule — in the two orders
+/// `CycleOrder` describes, as two independently bindable keys rather than one
+/// key plus the "Order" setting. Each hardcodes its order rather than reading
+/// the stored setting, which is what lets both be bound and used in the same
+/// session without one silently changing what the other does. `cycleGroupWindows`
+/// is unchanged and still follows the stored `AppStore.cycleOrder` — splitting
+/// it the same way was not asked for, and would change what ⌃` does for
+/// anyone who already has it bound.
 enum ShortcutAction: Hashable, Codable {
-    /// Cycle windows within the capsule you are working in.
+    /// Cycle windows within the capsule you are working in. Ordered by the
+    /// stored `AppStore.cycleOrder` setting.
     case cycleGroupWindows
-    /// Cycle windows of the frontmost app, within that capsule.
+    /// Cycle windows of the frontmost app, within that capsule. Always
+    /// most-recently-used — see the type's doc comment.
     case cycleAppWindows
+    /// Cycle windows of the frontmost app, within that capsule. Always the
+    /// strip's own left-to-right order — see the type's doc comment.
+    case cycleAppWindowsInOrder
     /// Cycle the things the strip draws, across every capsule — ⌥Tab.
     case cycleEntries
 
@@ -20,6 +35,7 @@ enum ShortcutAction: Hashable, Codable {
         switch self {
         case .cycleGroupWindows: "cycleGroupWindows"
         case .cycleAppWindows: "cycleAppWindows"
+        case .cycleAppWindowsInOrder: "cycleAppWindowsInOrder"
         case .cycleEntries: "cycleEntries"
         }
     }
@@ -28,6 +44,7 @@ enum ShortcutAction: Hashable, Codable {
         switch storageKey {
         case "cycleGroupWindows": .cycleGroupWindows
         case "cycleAppWindows": .cycleAppWindows
+        case "cycleAppWindowsInOrder": .cycleAppWindowsInOrder
         case "cycleEntries": .cycleEntries
         default: nil
         }
@@ -36,7 +53,8 @@ enum ShortcutAction: Hashable, Codable {
     var label: String {
         switch self {
         case .cycleGroupWindows: "Cycle windows in group"
-        case .cycleAppWindows: "Cycle windows of current app"
+        case .cycleAppWindows: "Cycle windows of current app (most recent)"
+        case .cycleAppWindowsInOrder: "Cycle windows of current app (strip order)"
         case .cycleEntries: "Switch between everything on the strip"
         }
     }

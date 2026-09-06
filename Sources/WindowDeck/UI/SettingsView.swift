@@ -608,7 +608,7 @@ struct ShortcutsSettingsView: View {
     /// Named rather than sliced out of one list by position — the sections drifted
     /// apart the moment an action was added in the middle.
     private static let windowActions: [ShortcutAction] = [
-        .cycleEntries, .cycleGroupWindows, .cycleAppWindows
+        .cycleEntries, .cycleGroupWindows, .cycleAppWindows, .cycleAppWindowsInOrder
     ]
 
     var body: some View {
@@ -623,17 +623,30 @@ struct ShortcutsSettingsView: View {
 
                 ⌥Tab moves between the things the strip draws, across every capsule — a stacked \
                 app is one entry however many windows it holds, and a capsule folded away is still \
-                listed. The other two stay inside the capsule you are working in.
+                listed. The other three stay inside the capsule you are working in.
+
+                The two "current app" shortcuts offer the same windows in different orders — most \
+                recent first, like ⌘Tab, or the strip's own left-to-right order, which keeps each \
+                window's position stable so it can be learned. Bind whichever you use, or both.
                 """)
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-                Picker("Order", selection: $store.cycleOrder) {
+                Picker("Order (windows in group)", selection: $store.cycleOrder) {
                     ForEach(CycleOrder.allCases) { order in
                         Text(order.label).tag(order)
                     }
                 }
                 Text(store.cycleOrder.explanation)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Picker("Style", selection: $store.switcherStyle) {
+                    ForEach(SwitcherStyle.allCases) { style in
+                        Text(style.label).tag(style)
+                    }
+                }
+                Text(store.switcherStyle.explanation)
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

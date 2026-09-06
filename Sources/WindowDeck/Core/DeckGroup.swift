@@ -171,6 +171,18 @@ struct DeckGroup: Identifiable, Hashable {
     /// having to notice. That is why this can be a bare bundle id: there are no
     /// window ids to go stale and nothing to prune.
     var stackedAppBundleIDs: Set<String> = []
+    /// How each stacked application's windows were arranged when it was stacked,
+    /// as their `w<id>` order keys.
+    ///
+    /// Runtime and on-disk both, but *not* part of `order`: putting the member
+    /// keys back into the arrangement was tried and collides with dragging —
+    /// `draggedKey` maps a stacked window to `s<bundle>`, so `moveItem` moves the
+    /// slot and strands the member keys. Kept here, it touches nothing else.
+    ///
+    /// Stacking used to simply delete the members' keys, so unstacking handed
+    /// back `stackKeys`' order — the sweep's, by application name then title —
+    /// and an arrangement was silently discarded by stacking.
+    var stackedOrder: [String: [String]] = [:]
     /// The fallback group — "Main".
     ///
     /// Every window that no other group claims is drawn in it, so its membership
@@ -205,10 +217,12 @@ struct DeckGroup: Identifiable, Hashable {
         clusters: [WindowCluster] = [],
         pinnedApps: [PinnedApp] = [],
         stackedAppBundleIDs: Set<String> = [],
+        stackedOrder: [String: [String]] = [:],
         isMain: Bool = false
     ) {
         self.pinnedApps = pinnedApps
         self.stackedAppBundleIDs = stackedAppBundleIDs
+        self.stackedOrder = stackedOrder
         self.id = id
         self.name = name
         self.memberIDs = memberIDs
@@ -241,5 +255,27 @@ struct DeckGroup: Identifiable, Hashable {
         }
         clusters.removeAll { !$0.isViable && $0.savedMembers.isEmpty }
         return true
+    }
+}
+
+/// A capsule as a *menu* sees it: an id to act on and a name to draw.
+///
+/// Tiles are handed these rather than whole `DeckGroup` values. A `DeckGroup` is
+/// `Hashable` over six heap-backed collections — `memberIDs`, `order`,
+/// `savedMembers`, `savedOrder`, `clusters`, `pinnedApps` — so passing one into a
+/// view makes SwiftUI's per-tile diff deep-compare the entire arrangement of that
+/// capsule on every redraw. Main's `order` runs to seventy-odd keys in a real
+/// session and every window tile was carrying at least one such value, freshly
+/// allocated, so the comparison could never take the buffer-identity fast path.
+///
+/// Only `id` and `name` were ever read from them. The id has to stay exact: the
+/// checkmarks and the pin ticks key on it.
+struct GroupChoice: Identifiable, Equatable, Hashable {
+    let id: UUID
+    let name: String
+
+    init(_ group: DeckGroup) {
+        self.id = group.id
+        self.name = group.name
     }
 }

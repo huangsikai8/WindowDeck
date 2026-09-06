@@ -24,6 +24,15 @@ final class AllGroupsPanel {
     var onSelect: ((WindowInfo) -> Void)?
     /// Bring a folded group back into the strip.
     var onExpand: ((UUID) -> Void)?
+    /// Hovering one of the icons, with the icon's rect in *screen* coordinates.
+    /// Deliberately the same contract the strip's tiles report, so both feed one
+    /// `HoverController` and the escalation here is literally the strip's, not a
+    /// second one that could drift from it.
+    var onHover: ((WindowInfo, Bool, CGRect) -> Void)?
+    /// The panel went away. Ordering a window out does not deliver a hover exit
+    /// to the views inside it, so a preview opened from here would otherwise
+    /// linger over a panel that is no longer on screen.
+    var onHide: (() -> Void)?
 
     private var dismissMonitors: [Any] = []
 
@@ -38,7 +47,11 @@ final class AllGroupsPanel {
             defer: false
         )
         panel.isFloatingPanel = true
-        panel.level = .popUpMenu
+        // Above the strip (.floating, 3) and *below* the hover preview (5). The
+        // preview is anchored to this panel's own icons now, so at .popUpMenu
+        // the plate drew over the very thumbnail it had just asked for. Context
+        // menus opened from here are at the menu level and still come forward.
+        panel.level = NSWindow.Level(rawValue: 4)
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -54,6 +67,10 @@ final class AllGroupsPanel {
         model.onExpand = { [weak self] groupID in
             self?.hide()
             self?.onExpand?(groupID)
+        }
+        model.onHover = { [weak self] window, hovering, rect in
+            guard let self else { return }
+            self.onHover?(window, hovering, self.screenRect(fromHosting: rect))
         }
     }
 
@@ -79,6 +96,20 @@ final class AllGroupsPanel {
     func hide() {
         stopWatching()
         panel.orderOut(nil)
+        onHide?()
+    }
+
+    /// SwiftUI reports frames top-left-origin within the hosting view; screen
+    /// coordinates are bottom-left-origin. The same conversion `DeckController`
+    /// does for the strip, against this panel's frame instead.
+    private func screenRect(fromHosting rect: CGRect) -> CGRect {
+        let frame = panel.frame
+        return CGRect(
+            x: frame.minX + rect.minX,
+            y: frame.minY + (frame.height - rect.maxY),
+            width: rect.width,
+            height: rect.height
+        )
     }
 
     /// Closes on a click anywhere else, the way a menu does. The panel ignores
@@ -121,6 +152,8 @@ final class AllGroupsModel {
     @ObservationIgnored var onSelect: ((WindowInfo) -> Void)?
     @ObservationIgnored var onExpand: ((UUID) -> Void)?
     @ObservationIgnored var onClose: ((WindowInfo) -> Void)?
+    /// Enter/exit plus the icon's frame in this panel's hosting view.
+    @ObservationIgnored var onHover: ((WindowInfo, Bool, CGRect) -> Void)?
     /// The panel builds its own rows so a reorder or a membership change made
     /// from here is visible immediately. Without it the list is a snapshot taken
     /// when the panel opened, and a dragged icon springs back to where it was.
@@ -268,36 +301,43 @@ private struct AllGroupsContent: View {
 
     @ViewBuilder
     private func icon(_ window: WindowInfo, in row: AllGroupsModel.Row) -> some View {
-        Button {
-            model.onSelect?(window)
-        } label: {
-            if let image = window.icon {
-                Image(nsImage: image)
-                    .resizable()
-                    .frame(width: 26, height: 26)
+        // Wrapped rather than carrying `.onHover` here, because the preview
+        // anchors to this icon's own rect and each icon therefore needs its own
+        // frame state — the same shape `EntryTile` uses on the strip.
+        HoverAnchor { hovering, frame in model.onHover?(window, hovering, frame) } content: {
+            Button {
+                model.onSelect?(window)
+            } label: {
+                if let image = window.icon {
+                    Image(nsImage: image)
+                        .resizable()
+                        .frame(width: 26, height: 26)
+                }
             }
-        }
-        .buttonStyle(.plain)
-        .help(window.displayTitle)
-        .opacity(dragging == window.id ? 0.35 : 1)
-        .contextMenu { menu(for: window, in: row) }
-        .onDrag {
-            dragging = window.id
-            draggingFrom = row.id
-            armDragSafety()
-            // Unused — the reorder is driven by `dragging` — but a drag will not
-            // begin without a provider.
-            return NSItemProvider(object: "w\(window.id)" as NSString)
-        }
-        .onDrop(of: [.text], isTargeted: nil) { _ in
-            defer { dragging = nil; draggingFrom = nil }
-            guard let source = dragging, source != window.id,
-                  // Refused across groups on purpose: a drag here reorders, it
-                  // never refiles.
-                  draggingFrom == row.id else { return false }
-            model.store?.moveItem("w\(source)", before: "w\(window.id)", in: row.id)
-            model.reload()
-            return true
+            .buttonStyle(.plain)
+            // No `.help()`: its ~1.5s system delay is the very thing the hover
+            // preview replaces, and `HoverController` names the window instantly
+            // even with previews turned off. Same reasoning as `EntryTile`.
+            .opacity(dragging == window.id ? 0.35 : 1)
+            .contextMenu { menu(for: window, in: row) }
+            .onDrag {
+                dragging = window.id
+                draggingFrom = row.id
+                armDragSafety()
+                // Unused — the reorder is driven by `dragging` — but a drag will not
+                // begin without a provider.
+                return NSItemProvider(object: "w\(window.id)" as NSString)
+            }
+            .onDrop(of: [.text], isTargeted: nil) { _ in
+                defer { dragging = nil; draggingFrom = nil }
+                guard let source = dragging, source != window.id,
+                      // Refused across groups on purpose: a drag here reorders, it
+                      // never refiles.
+                      draggingFrom == row.id else { return false }
+                model.store?.moveItem("w\(source)", before: "w\(window.id)", in: row.id)
+                model.reload()
+                return true
+            }
         }
     }
 
@@ -343,7 +383,7 @@ private struct AllGroupsContent: View {
 
             Divider()
 
-            let targets = store.groupWithTargets(for: window.id, in: row.id)
+            let targets = store.groupWithTargets(in: row.id)
             if !targets.isEmpty {
                 Menu("Group with") {
                     ForEach(targets) { target in
@@ -355,9 +395,9 @@ private struct AllGroupsContent: View {
                             Text(target.isCluster
                                  ? "Add to \(target.name) (\(target.detail))"
                                  : "\(target.detail) — \(target.name)"
-                                 + (target.isSelf ? "   (this window)" : ""))
+                                 + (target.isSelf(window.id) ? "   (this window)" : ""))
                         }
-                        .disabled(target.isSelf)
+                        .disabled(target.isSelf(window.id))
                     }
                 }
             }
@@ -386,5 +426,33 @@ private struct AllGroupsContent: View {
         } label: {
             Label(name, systemImage: store.isPinned(bundleID, in: groupID) ? "checkmark" : "")
         }
+    }
+}
+
+/// Reports enter and exit for one icon along with the icon's frame in the
+/// hosting view, which is what the hover preview anchors to.
+///
+/// Its own view because the frame has to be `@State` *per icon*: a single piece
+/// of state in the row would be overwritten by whichever icon laid out last, and
+/// every preview would then rise from the same place. The frame is read from a
+/// background `GeometryReader` and the hover is taken on the wrapper, exactly as
+/// `EntryTile` does it — reading the hover on the background instead lets the
+/// button in front swallow it.
+private struct HoverAnchor<Content: View>: View {
+    let onHover: (Bool, CGRect) -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var frame: CGRect = .zero
+
+    var body: some View {
+        content()
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { frame = geo.frame(in: .global) }
+                        .onChange(of: geo.frame(in: .global)) { _, new in frame = new }
+                }
+            )
+            .onHover { hovering in onHover(hovering, frame) }
     }
 }

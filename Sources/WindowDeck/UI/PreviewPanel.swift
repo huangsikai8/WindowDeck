@@ -128,9 +128,21 @@ final class HoverController {
         // exists to avoid firing on a passing sweep, and that has already been
         // settled by the time the panel is up. Skipping the collapsed state
         // entirely also avoids a visible shrink-then-grow between entries.
-        if isWarm && mode.wantsThumbnail {
-            model.image = service.cachedImage(for: window.id)
-            expand(window, anchor: anchor)
+        if isWarm {
+            if mode.wantsThumbnail {
+                model.image = service.cachedImage(for: window.id)
+                expand(window, anchor: anchor)
+                return
+            }
+            // Title-only gets a warm path too, and used not to: the shortcut was
+            // `isWarm && mode.wantsThumbnail`, so the one mode that shows nothing
+            // *but* the chip was the one mode that always paid the full
+            // `titleDelay`. Sliding along the row gave a chip per tile in
+            // thumbnail mode and nothing at all in title-only — the opposite of
+            // what the setting promises, since the chip is all it has to offer.
+            model.image = nil
+            model.isExpanded = false
+            presentCollapsed(anchor: anchor)
             return
         }
 
@@ -138,7 +150,12 @@ final class HoverController {
         model.isExpanded = false
 
         let present: () -> Void = { [weak self] in self?.presentCollapsed(anchor: anchor) }
-        if timings.titleDelay > 0 {
+        // ⌘ held skips the wait, exactly as it does for the stack list: the
+        // delay is there to stop a chip firing on a pointer crossing the bar,
+        // and holding a modifier says the hover is deliberate. Only the *title*
+        // is hurried — the thumbnail keeps its own delay, since that is a
+        // capture and the reason for pacing it is different.
+        if timings.titleDelay > 0, !NSEvent.modifierFlags.contains(.command) {
             let work = DispatchWorkItem(block: present)
             showWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + timings.titleDelay, execute: work)
@@ -166,6 +183,12 @@ final class HoverController {
     // MARK: - The two states
 
     private func presentCollapsed(anchor: CGRect) {
+        // Held here as well as in `expand`. Warmth means "something is on
+        // screen", and in title-only mode the chip is the only thing there is —
+        // without this the strip never became warm at all in that mode, so the
+        // path above could never fire. `holders` is a set, so holding twice
+        // under one name is idempotent and the single release still balances.
+        StripWarmth.shared.hold("preview")
         layout(anchor: anchor, expanded: false)
         panel.orderFrontRegardless()
     }
@@ -233,7 +256,14 @@ final class HoverController {
         if let screen = NSScreen.main {
             x = min(max(x, screen.frame.minX + 8), screen.frame.maxX - width - 8)
         }
-        let y = anchor.maxY - Self.entryOverlap
+        var y = anchor.maxY - Self.entryOverlap
+        // Only ever bites for an anchor well up the screen — an icon in the
+        // all-groups panel with many groups open. A strip tile is at the bottom
+        // edge, so nothing here changes for it, and the caption's fixed position
+        // holds in every case where the clamp does not fire.
+        if let screen = NSScreen.main {
+            y = min(y, screen.visibleFrame.maxY - height - 8)
+        }
 
         panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
     }
@@ -260,6 +290,11 @@ final class HoverController {
         }
 
         hideWork?.cancel()
+        // "The panel" is the thumbnail in the thumbnail modes and the bare title
+        // chip in `titleAndPeek` — one gesture, whatever the panel currently
+        // draws. Nothing here distinguishes the two states, and it must not: the
+        // chip is the only thing `titleAndPeek` ever shows, so gating this on
+        // `model.isExpanded` would give that mode no escalation at all.
         guard mode.wantsPeek, let window = current, !window.isMinimized else { return }
 
         peekWork?.cancel()
@@ -328,6 +363,21 @@ final class HoverController {
 
     func forget(_ id: CGWindowID) {
         service.forget(id)
+    }
+
+    // MARK: - Self-test hooks
+
+    /// Whether a peek is still scheduled. Only for the self-test, which cannot
+    /// let the timer fire — `SelfTest.run` exits before the run loop turns — but
+    /// can check whether resting on the panel armed one.
+    var hasPendingPeekForTesting: Bool {
+        guard let peekWork else { return false }
+        return !peekWork.isCancelled
+    }
+
+    /// Drives the panel's own hover from the self-test, which has no pointer.
+    func panelHoverForTesting(_ hovering: Bool) {
+        panelHover(hovering)
     }
 
     /// Takes the preview down at once, cancelling anything scheduled.

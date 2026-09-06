@@ -60,6 +60,11 @@ final class PeekOverlayController {
     }
 
     var isVisible: Bool { panel.isVisible }
+
+    /// The panel's frame, for the self-test. The peek's whole claim is that it
+    /// sits exactly where the window really does, so this is the one property
+    /// worth guarding when the content around the image changes.
+    var frameForTesting: CGRect { panel.frame }
 }
 
 @MainActor
@@ -71,11 +76,41 @@ final class PeekOverlayModel {
 struct PeekOverlayContent: View {
     @Bindable var model: PeekOverlayModel
 
+    /// Drawn *inside* the panel's bounds and never outside it. The panel is set
+    /// to the window's own screen rect, and the whole point of the peek is that
+    /// the image sits exactly where the window really is — a border that grew
+    /// the frame, or an `.overlay` that stroked on the boundary, would put the
+    /// picture a point off its own window. `strokeBorder` insets by half the
+    /// line width for this reason; `stroke` would straddle the edge.
+    private static let borderWidth: CGFloat = 2
+    /// The capture is the window alone, with its rounded corners carried as
+    /// transparent pixels, so a square border would cut across them and hang in
+    /// space at each corner. This is the standard macOS window radius; a window
+    /// that is genuinely square-cornered shows a hairline gap there, which is
+    /// the better way round to be wrong.
+    private static let cornerRadius: CGFloat = 10
+
     var body: some View {
         if let image = model.image {
             Image(nsImage: image)
                 .resizable()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(
+                    RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                        .strokeBorder(.white.opacity(0.9), lineWidth: Self.borderWidth)
+                )
+                .overlay(
+                    // A white line disappears on a white document, which is a
+                    // large share of what ever gets peeked. This hairline sits
+                    // immediately inside it so the edge reads on any content —
+                    // the same reason the strip's dots are contrasted against
+                    // the plate directly underneath rather than given one
+                    // colour per meaning.
+                    RoundedRectangle(cornerRadius: Self.cornerRadius - Self.borderWidth,
+                                     style: .continuous)
+                        .strokeBorder(.black.opacity(0.22), lineWidth: 1)
+                        .padding(Self.borderWidth)
+                )
         } else {
             Color.clear
         }

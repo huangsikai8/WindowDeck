@@ -10,7 +10,7 @@ struct EntryTile: View {
     let width: CGFloat
     let showsTitle: Bool
     let iconSize: CGFloat
-    let groups: [DeckGroup]
+    let groups: [GroupChoice]
     /// The one capsule this window is in. A window is drawn once, in one place,
     /// so this is a single group and not a set — the checkmark in the menu marks
     /// where it is, and picking another moves it.
@@ -37,7 +37,7 @@ struct EntryTile: View {
     /// group of that name, which has not existed since the strip became one row
     /// of capsules — it quietly pinned to Main, so the row it drew was a second,
     /// differently-named way to do what the Main row below it already did.
-    var pinTargets: [DeckGroup] = []
+    var pinTargets: [GroupChoice] = []
     /// What this window can be merged with, and the action that does it.
     var groupWithTargets: [AppStore.GroupWithTarget] = []
     var onGroupWith: ((CGWindowID) -> Void)?
@@ -49,6 +49,10 @@ struct EntryTile: View {
     var onStack: (() -> Void)?
 
     @State private var isHovering = false
+    /// ⌘-click: open the titles list for whatever this tile stands for, with no
+    /// hover delay. The delay exists to stop a panel firing on a pointer merely
+    /// crossing the bar, and a modifier-click has already settled that.
+    var onShowList: ((CGRect) -> Void)?
     @State private var frame: CGRect = .zero
 
     /// Sizes come from the strip that is drawing this tile, so every tile in the
@@ -56,7 +60,19 @@ struct EntryTile: View {
     @Environment(\.deckMetrics) private var metrics
 
     var body: some View {
-        Button(action: onActivate) {
+        // Read at click time rather than tracked: `NSEvent.modifierFlags` is the
+        // live state, and a SwiftUI Button action carries no event of its own.
+        Button(action: {
+            // A force click has already opened the list from the window monitor,
+            // and its release arrives here as an ordinary click — so it is
+            // swallowed rather than raising the window behind the list.
+            if ForceClick.consumeSuppression() { return }
+            if NSEvent.modifierFlags.contains(.command), let onShowList {
+                onShowList(frame)
+            } else {
+                onActivate()
+            }
+        }) {
             HStack(spacing: 6) {
                 if let icon = window.icon {
                     Image(nsImage: icon)
@@ -199,11 +215,11 @@ struct EntryTile: View {
                         Text(target.isCluster
                              ? "Add to \(target.name) (\(target.detail))"
                              : "\(target.detail) — \(target.name)"
-                             + (target.isSelf ? "   (this window)" : ""))
+                             + (target.isSelf(window.id) ? "   (this window)" : ""))
                     }
                     // Shown, not selectable: you can see where you are in the
                     // order without being able to group a window with itself.
-                    .disabled(target.isSelf)
+                    .disabled(target.isSelf(window.id))
                 }
             }
         }

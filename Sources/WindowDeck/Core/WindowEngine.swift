@@ -60,6 +60,27 @@ final class WindowEngine {
     private var knownWindowIDs: Set<CGWindowID> = []
     private var hasSeededKnownIDs = false
     private var refreshWork: DispatchWorkItem?
+
+    /// Where raising a window happens.
+    ///
+    /// Every step of a raise is synchronous IPC into the target application,
+    /// bounded only by `AX.messagingTimeout` — and a sampled profile of one
+    /// click measured **411 samples, 405 of them blocked**, 361 of those in
+    /// `kAXRaiseAction` alone. Left on the main thread that is a ~0.4s dead
+    /// strip on the interaction path: while it sits in `_AXMIGPerformAction`
+    /// the hotkey handler's main-actor hop cannot run, the `flagsChanged`
+    /// monitors cannot fire and nothing redraws. `scheduleRefresh` exists to
+    /// keep the *refresh* off this path; the raise itself was still on it, and
+    /// it is the more expensive half.
+    ///
+    /// **Serial, one work item per raise.** The order inside a raise is
+    /// load-bearing — the window element first, the application after — and a
+    /// concurrent queue would let two raises interleave, so the app would come
+    /// forward showing whichever window won the race rather than the one asked
+    /// for. `focusAll` enqueues its whole reversed loop as a single item for the
+    /// same reason: it depends on the last activation winning.
+    private let raiseQueue = DispatchQueue(
+        label: "com.sikaihuang.WindowDeck.raise", qos: .userInteractive)
     /// Windows seen reporting `AXStandardWindow` at least once. A window's
     /// subrole can change while it is minimised, and this is what stops that
     /// looking like the window closed. Pruned against the window server each
@@ -519,7 +540,7 @@ final class WindowEngine {
     ///
     /// The deprecated option is not a shortcut here; it is the only form that
     /// works from a background agent.
-    private func bringForward(pid: pid_t) {
+    private nonisolated static func bringForward(pid: pid_t) {
         let app = NSRunningApplication(processIdentifier: pid)
 
         // Unhiding is a separate verb from activating, and `activate()` will not
@@ -548,16 +569,37 @@ final class WindowEngine {
     }
 
     func focus(_ window: WindowInfo) {
+        // Stays on the main thread, and stays first. It opens the 0.6s window in
+        // which a stale window-server reading cannot overwrite the focus that
+        // was just asked for; deferring it is what made fast cycling build its
+        // candidate list from stale focus and appear to ignore presses.
         onFocusRequested?(window.id)
+
+        raiseQueue.async { [weak self] in
+            Self.raise(window)
+            // Scheduled from here rather than at the call site, so the timing is
+            // exactly what it was when the raise blocked: 0.12s *after* the
+            // window actually came forward, not 0.12s after asking.
+            DispatchQueue.main.async {
+                // Light: raising changes which window is in front, not what
+                // windows exist, so the Accessibility pass is skipped entirely.
+                self?.scheduleRefresh(full: false)
+            }
+        }
+    }
+
+    /// One window forward, in the order that works. Runs off the main thread and
+    /// touches nothing but the window it was handed, so it is `static`.
+    ///
+    /// `NSRunningApplication` is documented thread-safe and `AXUIElement` calls
+    /// carry no thread affinity — `AXSweeper` already relies on the second.
+    private nonisolated static func raise(_ window: WindowInfo) {
         if AX.bool(window.element, kAXMinimizedAttribute) {
             AX.setBool(window.element, kAXMinimizedAttribute, false)
         }
         AX.perform(window.element, kAXRaiseAction)
         AX.setBool(window.element, kAXMainAttribute, true)
         bringForward(pid: window.pid)
-        // Deferred, and light: raising changes which window is in front, not
-        // what windows exist, so the Accessibility pass is skipped entirely.
-        scheduleRefresh(full: false)
     }
 
     /// Brings every window of a cluster forward together.
@@ -570,25 +612,32 @@ final class WindowEngine {
         guard !windows.isEmpty else { return }
         if let first = windows.first { onFocusRequested?(first.id) }
 
-        for window in windows.reversed() {
-            if AX.bool(window.element, kAXMinimizedAttribute) {
-                AX.setBool(window.element, kAXMinimizedAttribute, false)
-            }
-            AX.perform(window.element, kAXRaiseAction)
-            AX.setBool(window.element, kAXMainAttribute, true)
-            bringForward(pid: window.pid)
+        // The whole loop is one work item. Split per window they could interleave
+        // with another raise and the "last one processed wins" rule — which is
+        // what makes the first member end up in front — would no longer hold.
+        raiseQueue.async { [weak self] in
+            for window in windows.reversed() { Self.raise(window) }
+            DispatchQueue.main.async { self?.scheduleRefresh() }
         }
-        scheduleRefresh()
     }
 
+    /// Off the main thread for the same reason a raise is: reading the close
+    /// button and pressing it are two more synchronous round trips into an
+    /// application that may be stuck, on the path of a button the user just
+    /// clicked.
     func close(_ window: WindowInfo) {
-        guard let button: AXUIElement = AX.value(window.element, kAXCloseButtonAttribute) else { return }
-        AX.perform(button, kAXPressAction)
-        scheduleRefresh(full: true)
+        raiseQueue.async { [weak self] in
+            guard let button: AXUIElement = AX.value(window.element, kAXCloseButtonAttribute)
+            else { return }
+            AX.perform(button, kAXPressAction)
+            DispatchQueue.main.async { self?.scheduleRefresh(full: true) }
+        }
     }
 
     func minimize(_ window: WindowInfo) {
-        AX.setBool(window.element, kAXMinimizedAttribute, true)
-        scheduleRefresh(full: true)
+        raiseQueue.async { [weak self] in
+            AX.setBool(window.element, kAXMinimizedAttribute, true)
+            DispatchQueue.main.async { self?.scheduleRefresh(full: true) }
+        }
     }
 }

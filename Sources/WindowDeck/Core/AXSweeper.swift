@@ -209,12 +209,43 @@ final class AXSweeper {
         }
 
         // Group by app so the strip reads like a Dock, stable across refreshes.
-        let sorted = results.sorted {
-            $0.appName == $1.appName
-                ? $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending
-                : $0.appName.localizedStandardCompare($1.appName) == .orderedAscending
+        //
+        // **The window id is the final tiebreak, and it is load-bearing.** Two
+        // windows of one application can carry the *same* title — two Chrome
+        // windows on the same page, a browser showing "New Tab" twice — and
+        // without a third key the comparator calls them equal. `sorted(by:)` is
+        // not documented as stable, so an equal pair comes out in whatever order
+        // `results` was built in: per application, from `kAXWindowsAttribute`,
+        // which is **front-to-back**. Raising one of the pair therefore moved it
+        // ahead of its twin, so `windows` was a function of z-order rather than
+        // of the window set.
+        //
+        // Measured from a live trace of ⌘` in a capsule holding five Chrome
+        // windows, two of them identically titled: the candidate list came out
+        // `[3750, 99, 3901, 104, 162]` while 3750 held focus and
+        // `[99, 3750, 3901, 104, 162]` while 99 did. Strip-order cycling puts you
+        // on the neighbour of where you stand, so the focused twin sat at index 0
+        // and the other at index 1 for ever — ⌘` ping-ponged between the two and
+        // the remaining three windows were unreachable. It also re-sorted the
+        // strip and forced a full redraw on every raise.
+        //
+        // Lifted out of the sweep so it can be tested: everything above it needs
+        // a live Accessibility client and a real window server, and this is the
+        // part that was wrong.
+        return Output(windows: Self.sorted(results),
+                      newlyStandard: newlyStandard, pidsWithWindows: sawWindow)
+    }
+
+    /// The strip's default order, and a **total** one — see the note above.
+    static func sorted(_ windows: [WindowInfo]) -> [WindowInfo] {
+        windows.sorted {
+            if $0.appName != $1.appName {
+                return $0.appName.localizedStandardCompare($1.appName) == .orderedAscending
+            }
+            let titles = $0.displayTitle.localizedStandardCompare($1.displayTitle)
+            if titles != .orderedSame { return titles == .orderedAscending }
+            return $0.id < $1.id
         }
-        return Output(windows: sorted, newlyStandard: newlyStandard, pidsWithWindows: sawWindow)
     }
 
     /// What an application had when it last answered, minus anything the window

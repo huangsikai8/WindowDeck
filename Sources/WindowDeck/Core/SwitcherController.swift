@@ -36,6 +36,12 @@ final class SwitcherController {
     /// is a mode rather than a second controller.
     private enum Mode { case windows, entries }
     private var mode: Mode = .windows
+    /// Which shortcut opened the session that is up, if any. `cycleGroupWindows`
+    /// and both app-only actions share `mode == .windows`, so `mode` alone
+    /// cannot tell a same-mode different-action press from a genuine repeat —
+    /// a press of one while the other's session is open would otherwise advance
+    /// that session with the wrong candidate list and the wrong order.
+    private var activeAction: ShortcutAction?
 
     private let store: AppStore
     private let panel = SwitcherPanel()
@@ -51,6 +57,7 @@ final class SwitcherController {
     private var triggerFlags: NSEvent.ModifierFlags = []
     private var flagsMonitors: [Any] = []
     private var keyMonitors: [Any] = []
+    private var clickMonitors: [Any] = []
     /// Guards against a tile re-appearing mid-scroll and queueing a second
     /// capture of the same window.
     private var pendingCaptures: Set<CGWindowID> = []
@@ -89,9 +96,24 @@ final class SwitcherController {
         }
     }
 
+    /// Which order a window-cycle action offers its candidates in.
+    /// `cycleGroupWindows` still follows the stored `AppStore.cycleOrder`
+    /// setting; the two app-only actions each hardcode theirs, which is what
+    /// lets both be bound and used independently in the same session. See
+    /// `ShortcutAction`'s doc comment.
+    private func order(for action: ShortcutAction) -> CycleOrder {
+        switch action {
+        case .cycleGroupWindows: store.cycleOrder
+        case .cycleAppWindows: .recentlyUsed
+        case .cycleAppWindowsInOrder: .stripOrder
+        case .cycleEntries: .recentlyUsed   // unused: entries never reads an order
+        }
+    }
+
     /// Called on every press of a cycle shortcut.
     func handle(action: ShortcutAction, reversed: Bool, shortcut: Shortcut) {
-        let appOnly = (action == .cycleAppWindows)
+        let appOnly = (action == .cycleAppWindows || action == .cycleAppWindowsInOrder)
+        let order = order(for: action)
         let wanted: Mode = (action == .cycleEntries) ? .entries : .windows
 
         if isActive {
@@ -103,8 +125,10 @@ final class SwitcherController {
             // what "it ignored my press" looked like.
             if !NSEvent.modifierFlags.intersection(triggerFlags).contains(triggerFlags) {
                 commit()
-            } else if wanted != mode {
-                // A different switcher entirely while one is open. Finish the
+            } else if action != activeAction {
+                // A different switcher entirely, or the same switcher's other
+                // order, while one is open — comparing the action rather than
+                // just `mode` is what catches the second case. Finish the
                 // session that is up rather than advancing it with the wrong
                 // list, then start the new one below.
                 commit()
@@ -119,12 +143,13 @@ final class SwitcherController {
         }
 
         mode = wanted
+        activeAction = action
         if wanted == .entries {
             beginEntries(reversed: reversed, shortcut: shortcut)
             return
         }
 
-        let candidates = store.cycleCandidates(appOnly: appOnly)
+        let candidates = store.cycleCandidates(appOnly: appOnly, order: order)
         // A single window is still worth showing when the key is *held* — you
         // get to see what the app has — but a quick tap has nothing to switch
         // to, so it commits to the window you are already in and nothing
@@ -137,12 +162,14 @@ final class SwitcherController {
         // which is the "swapping" motion. Per-view .animation() modifiers cannot
         // suppress a reorder; the transaction can.
         withTransaction(Transaction(animation: nil)) {
+            panel.model.style = store.switcherStyle
             panel.model.candidates = candidates
             // Where the first tap lands depends on how the list was ordered —
             // index 0 is the current window only in most-recently-used order —
             // so the store decides, next to the ordering that makes it true.
-            selection = store.cycleStartIndex(candidates, reversed: reversed)
+            selection = store.cycleStartIndex(candidates, reversed: reversed, order: order)
             candidateCount = candidates.count
+            panel.model.selectionCameFromPointer = false
             panel.model.selection = selection
 
             // Everything already captured is shown immediately. Opening performs
@@ -156,6 +183,13 @@ final class SwitcherController {
             }
             panel.model.images = images
         }
+
+        // Every input to a cycle decision, which is what found the sweep's
+        // unstable sort: the candidate list came out in a different order
+        // depending on which of two same-titled windows held focus.
+        Trace.debug(.hotkey, "cycle appOnly=\(appOnly) group=\(store.activeGroup.name) " +
+            "order=\(order.rawValue) focused=\(store.focusedWindowID.map(String.init) ?? "-") " +
+            "start=\(selection) candidates=\(candidates.map { "\($0.id):\($0.appName):\($0.displayTitle.prefix(20))" })")
 
         isActive = true
         triggerFlags = shortcut.triggerFlags
@@ -191,9 +225,11 @@ final class SwitcherController {
         guard !entries.isEmpty else { return }
 
         withTransaction(Transaction(animation: nil)) {
+            entryPanel.model.style = store.switcherStyle
             entryPanel.model.entries = entries
             selection = entries.count > 1 ? (reversed ? entries.count - 1 : 1) : 0
             candidateCount = entries.count
+            entryPanel.model.selectionCameFromPointer = false
             entryPanel.model.selection = selection
         }
 
@@ -256,16 +292,30 @@ final class SwitcherController {
     private func select(_ index: Int) {
         guard isActive, index >= 0, index < candidateCount else { return }
         selection = index
+        // Flagged before the write, so the panel's scroll-into-view can tell a
+        // hover from a keyboard step: the cell is already under the cursor, and
+        // re-centring it would move the content out from under the pointer.
         switch mode {
-        case .windows: panel.model.selection = index
-        case .entries: entryPanel.model.selection = index
+        case .windows:
+            panel.model.selectionCameFromPointer = true
+            panel.model.selection = index
+        case .entries:
+            entryPanel.model.selectionCameFromPointer = true
+            entryPanel.model.selection = index
         }
     }
 
     /// Called when the shortcut's key goes up, while its modifier may still be
     /// held. Ends the repeat and nothing else — the session ends on the
     /// *modifier* being released, which is a different event.
+    ///
+    /// Guarded to the action that actually opened the live session: holding
+    /// one cycler's key (repeat armed) and tapping a different one commits the
+    /// first and opens a fresh session for the second, per `handle` above — and
+    /// Carbon still delivers the first key's own release afterwards. Without
+    /// this guard that stale release would stop the *second* session's repeat.
     func handleRelease(action: ShortcutAction) {
+        guard action == activeAction else { return }
         stopRepeat()
     }
 
@@ -318,8 +368,12 @@ final class SwitcherController {
         guard candidateCount > 0 else { return }
         selection = ((selection + delta) % candidateCount + candidateCount) % candidateCount
         switch mode {
-        case .windows: panel.model.selection = selection
-        case .entries: entryPanel.model.selection = selection
+        case .windows:
+            panel.model.selectionCameFromPointer = false
+            panel.model.selection = selection
+        case .entries:
+            entryPanel.model.selectionCameFromPointer = false
+            entryPanel.model.selection = selection
         }
     }
 
@@ -387,6 +441,7 @@ final class SwitcherController {
 
     private func finish() {
         isActive = false
+        activeAction = nil
         triggerFlags = []
         stopRepeat()
         selection = 0
@@ -422,6 +477,20 @@ final class SwitcherController {
             if event.keyCode == 53 { self.cancel() }   // Escape
         }
 
+        // A click that lands outside the panel — on another app's window, or
+        // the desktop — cancels rather than committing. Without this the
+        // switcher stayed "active" through the click, and when the modifier
+        // finally came up it committed its own stale selection on top of
+        // whatever the click had just focused: a click meant to abandon the
+        // switcher ended up changing the window anyway. Global only: a global
+        // monitor never sees events delivered to this app's own windows, so a
+        // tap on the panel itself — already handled by `onClickIndex` — never
+        // reaches this handler.
+        let clickHandler: (NSEvent) -> Void = { [weak self] _ in
+            guard let self, self.isActive else { return }
+            self.cancel()
+        }
+
         if let m = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged], handler: flagsHandler) {
             flagsMonitors.append(m)
         }
@@ -438,12 +507,18 @@ final class SwitcherController {
         }) {
             keyMonitors.append(m)
         }
+        if let m = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown], handler: clickHandler
+        ) {
+            clickMonitors.append(m)
+        }
     }
 
     private func stopMonitoring() {
-        for monitor in flagsMonitors + keyMonitors { NSEvent.removeMonitor(monitor) }
+        for monitor in flagsMonitors + keyMonitors + clickMonitors { NSEvent.removeMonitor(monitor) }
         flagsMonitors.removeAll()
         keyMonitors.removeAll()
+        clickMonitors.removeAll()
     }
 }
 

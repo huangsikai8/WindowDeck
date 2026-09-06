@@ -32,6 +32,10 @@ struct AppStackTile: View {
     let onHover: (Bool, CGRect) -> Void
 
     @State private var isHovering = false
+    /// ⌘-click: open the titles list for whatever this tile stands for, with no
+    /// hover delay. The delay exists to stop a panel firing on a pointer merely
+    /// crossing the bar, and a modifier-click has already settled that.
+    var onShowList: ((CGRect) -> Void)?
     @State private var frame: CGRect = .zero
 
     /// Sizes come from the strip that is drawing this tile, so every tile in the
@@ -39,7 +43,19 @@ struct AppStackTile: View {
     @Environment(\.deckMetrics) private var metrics
 
     var body: some View {
-        Button(action: onActivate) {
+        // Read at click time rather than tracked: `NSEvent.modifierFlags` is the
+        // live state, and a SwiftUI Button action carries no event of its own.
+        Button(action: {
+            // A force click has already opened the list from the window monitor,
+            // and its release arrives here as an ordinary click — so it is
+            // swallowed rather than raising the window behind the list.
+            if ForceClick.consumeSuppression() { return }
+            if NSEvent.modifierFlags.contains(.command), let onShowList {
+                onShowList(frame)
+            } else {
+                onActivate()
+            }
+        }) {
             iconLayer
                 .padding(.bottom, metrics.dotClearance)
                 .frame(width: width, height: metrics.tileHeight)

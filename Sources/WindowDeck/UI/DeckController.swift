@@ -14,6 +14,27 @@ final class DeckController {
     private let allGroups = AllGroupsPanel()
     private let stackPanel = AppStackPanel()
 
+    /// The tile the pointer is over, kept so a force click can act on it without
+    /// any tile having to handle pressure events itself.
+    ///
+    /// Pressure events are delivered to whichever view took the `mouseDown`, so
+    /// catching them per tile would mean an overlay that hit-tests — and an
+    /// overlay that hit-tests swallows the click, the context menu and the drag.
+    /// One monitor plus the hover the controller is already told about costs
+    /// none of that.
+    private var hoveredListTarget: (bundleID: String, name: String,
+                                    windows: [WindowInfo], frame: CGRect)?
+    private var pressureMonitor: Any?
+    private var flagsMonitors: [Any] = []
+    /// Re-runs the hover for whatever the pointer is on, so ⌘ pressed *after*
+    /// arriving at a tile has the same effect as ⌘ held on the way in.
+    private var showHoveredNow: (() -> Void)?
+    private var showListHandlerForForceClick: ((String, String, [WindowInfo], CGRect) -> Void)?
+    private var stackHoverHandlerForReplay: ((String, String, [WindowInfo], Bool, CGRect) -> Void)?
+    /// Stage only counts as a force click on the way *up* through 2, or one press
+    /// fires repeatedly as the reading wobbles at the threshold.
+    private var lastPressureStage = 0
+
     private var isHiddenForFullscreen = false
     /// Hidden deliberately via the menu bar item, which fullscreen must not undo.
     private var isUserHidden = false
@@ -35,6 +56,8 @@ final class DeckController {
         var showAllGroups: () -> Void = {}
         var stackHoverHandler: (String, String, [WindowInfo], Bool, CGRect) -> Void
             = { _, _, _, _, _ in }
+        var showListHandler: (String, String, [WindowInfo], CGRect) -> Void
+            = { _, _, _, _ in }
         self.hosting = NSHostingView(rootView: DeckView(
             store: store,
             onActivate: onActivate,
@@ -47,6 +70,9 @@ final class DeckController {
             onShowAllGroups: { showAllGroups() },
             onStackHover: { bundleID, name, windows, hovering, frame in
                 stackHoverHandler(bundleID, name, windows, hovering, frame)
+            },
+            onShowList: { bundleID, name, windows, frame in
+                showListHandler(bundleID, name, windows, frame)
             }
         ))
 
@@ -85,21 +111,79 @@ final class DeckController {
         allGroups.onExpand = { [weak self] groupID in
             self?.store.setCollapsed(false, for: groupID)
         }
+        // The same escalation the strip has, on the same controller. A window is
+        // a window wherever it is drawn, and running a second `HoverController`
+        // for this panel would be two sets of timers that could disagree about
+        // whether the pointer is already scanning — which is the state
+        // `StripWarmth` exists to keep single.
+        allGroups.onHover = { [weak self] window, hovering, anchor in
+            self?.beginHover(window, anchor: anchor, entering: hovering)
+        }
+        // The panel is dismissed by a click elsewhere or by Escape, neither of
+        // which delivers a hover exit to the icons inside it, so the preview has
+        // to be told directly or it outlives the row it rose from.
+        allGroups.onHide = { [weak self] in self?.hover.cancel() }
+
+        // Clicking the thumbnail is the one hover action that really switches.
+        // Owned here rather than by the caller because a commit from the
+        // all-groups panel must also take that panel down: it belongs to this
+        // app, so its own dismissal monitor — which only sees clicks delivered
+        // to *other* applications — never fires for a click on the preview.
+        hover.onCommit = { [weak self] window in
+            guard let self else { return }
+            if self.allGroups.isVisible { self.allGroups.hide() }
+            self.onActivateWindow?(window)
+        }
 
         hoverHandler = { [weak self] window, hovering, frame in
             guard let self else { return }
-            // Pulled fresh each time so Settings changes take effect immediately.
-            self.hover.timings = self.store.hoverTimings
-            self.hover.mode = self.store.previewMode
-            self.hover.entryHover(
-                window,
+            self.hoveredListTarget = hovering
+                ? (bundleID: "w\(window.id)", name: window.appName,
+                   windows: [window], frame: frame)
+                : nil
+            self.showHoveredNow = hovering
+                ? { [weak self] in
+                    guard let self else { return }
+                    self.beginHover(window, anchor: self.screenRect(fromHosting: frame),
+                                    entering: true)
+                  }
+                : nil
+            self.beginHover(window, anchor: self.screenRect(fromHosting: frame),
+                            entering: hovering)
+        }
+
+        showListHandler = { [weak self] bundleID, name, windows, frame in
+            guard let self else { return }
+            // The preview and the list are mutually exclusive over the strip, and
+            // a ⌘-click is an unambiguous request for the list — so the preview
+            // goes without the handover dance the hover path needs.
+            self.hover.cancel()
+            // The front window of whatever is being listed, not the globally focused
+            // one: a list of another application's windows must still say which of
+            // them you would get, and a single-window list must still tick its row.
+            // Same recency the tile's own click uses, so the two cannot disagree.
+            self.stackPanel.currentWindowID = self.store.stackWindowsByRecency(windows).first?.id
+            self.stackPanel.showNow(
+                bundleID: bundleID,
+                name: name,
+                windows: windows,
                 anchor: self.screenRect(fromHosting: frame),
-                entering: hovering
+                timings: self.store.hoverTimings,
+                mode: self.store.previewMode
             )
         }
 
         stackHoverHandler = { [weak self] bundleID, name, windows, hovering, frame in
             guard let self else { return }
+            self.hoveredListTarget = hovering
+                ? (bundleID: bundleID, name: name, windows: windows, frame: frame)
+                : nil
+            self.showHoveredNow = hovering
+                ? { [weak self] in
+                    guard let self else { return }
+                    self.stackHoverHandlerForReplay?(bundleID, name, windows, true, frame)
+                  }
+                : nil
             // The two panels are mutually exclusive: a stack tile has no single
             // window to preview, and leaving one up while the other opens would
             // stack two floating panels over the strip.
@@ -112,6 +196,11 @@ final class DeckController {
             // full delay while a thumbnail was still visibly up. Nothing left
             // the bar; this is a handover, not a departure. Both run in one
             // turn, so the preview never draws a frame alongside the list.
+            // The front window of whatever is being listed, not the globally focused
+            // one: a list of another application's windows must still say which of
+            // them you would get, and a single-window list must still tick its row.
+            // Same recency the tile's own click uses, so the two cannot disagree.
+            self.stackPanel.currentWindowID = self.store.stackWindowsByRecency(windows).first?.id
             self.stackPanel.mode = self.store.previewMode
             self.stackPanel.hover(
                 bundleID: bundleID,
@@ -124,9 +213,90 @@ final class DeckController {
             if hovering { self.hover.cancel() }
         }
 
+        // Assigned *after* every handler above, not beside the first of them.
+        // These capture the closures by value, so taking a copy before the one
+        // it names has been assigned captures the empty placeholder — which is
+        // exactly what happened: ⌘ on a resting pointer worked for a single
+        // window, whose replay calls `beginHover` directly, and did nothing at
+        // all for a stack or a cluster, whose replay went through this copy.
+        showListHandlerForForceClick = showListHandler
+        stackHoverHandlerForReplay = stackHoverHandler
+        startForceClickMonitor()
+        startModifierMonitor()
+
         stackPanel.onSelect = { [weak self] window in
             self?.onActivateWindow?(window)
         }
+    }
+
+    /// ⌘ pressed while the pointer is already resting on a tile shows its titles
+    /// at once, exactly as arriving with ⌘ already held does.
+    ///
+    /// The modifier is read when a hover *begins*, so without this the gesture
+    /// only worked one way round — settle on an icon, then press ⌘, and nothing
+    /// re-evaluated. Replaying the hover is what makes the two orders the same
+    /// thing rather than two code paths that have to agree.
+    ///
+    /// Global *and* local, for the reason the switcher's monitors are: the strip
+    /// is a non-activating panel, so this application is usually not the one
+    /// receiving key events, and a local monitor alone would never see the press.
+    private func startModifierMonitor() {
+        let handler: (NSEvent) -> Void = { [weak self] event in
+            guard let self, event.modifierFlags.contains(.command) else { return }
+            self.showHoveredNow?()
+        }
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged], handler: handler) {
+            flagsMonitors.append(m)
+        }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { event in
+            handler(event)
+            return event
+        } {
+            flagsMonitors.append(m)
+        }
+    }
+
+    /// A force click on a tile opens its list, exactly as ⌘-click does.
+    ///
+    /// Local, not global: a global monitor cannot consume events and this one
+    /// does not need to — the suppression below is what stops the ordinary click
+    /// going through, since a force click *begins* as one and the raise would
+    /// otherwise happen before the list appeared.
+    ///
+    /// Whether pressure events reach a `.nonactivatingPanel` at all is the one
+    /// thing here that could not be settled by reading, so the trace line stays:
+    /// it separates "this trackpad or this panel never sees stage 2" from "it
+    /// does and the wiring is wrong", which are indistinguishable from a tile
+    /// that simply does nothing.
+    private func startForceClickMonitor() {
+        pressureMonitor = NSEvent.addLocalMonitorForEvents(matching: [.pressure]) { [weak self] event in
+            guard let self else { return event }
+            let stage = event.stage
+            defer { self.lastPressureStage = stage }
+            guard stage >= 2, self.lastPressureStage < 2 else { return event }
+
+            Trace.debug(.ui, "force click stage=\(stage) target="
+                + (self.hoveredListTarget?.bundleID ?? "none"))
+            guard let target = self.hoveredListTarget else { return event }
+
+            // Consumed by the tile's own action, which runs on mouse-up — after
+            // this. Without it the window is raised and *then* the list opens,
+            // which is the same conflict that ruled out double-click.
+            ForceClick.suppressNextActivation = true
+            self.showListHandlerForForceClick?(target.bundleID, target.name,
+                                               target.windows, target.frame)
+            return event
+        }
+    }
+
+    /// One entry point for the hover escalation, whether the pointer is on a
+    /// strip tile or on an icon in the all-groups panel. `anchor` is already in
+    /// screen coordinates; each caller converts from its own panel.
+    private func beginHover(_ window: WindowInfo, anchor: CGRect, entering: Bool) {
+        // Pulled fresh each time so Settings changes take effect immediately.
+        hover.timings = store.hoverTimings
+        hover.mode = store.previewMode
+        hover.entryHover(window, anchor: anchor, entering: entering)
     }
 
     /// SwiftUI reports frames top-left-origin within the hosting view; screen

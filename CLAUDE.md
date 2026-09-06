@@ -367,6 +367,27 @@ group" bugs live. Turn it on with `WINDOWDECK_TRACE=1`.
 The log honours `WINDOWDECK_STATE_DIR` for the same reason the state file does, and the self-test
 asserts it: fabricated lines interleaved with a live session's would cost the log its only value.
 
+**An `order` line exists because nothing recorded ordering at all.** Membership was logged from the
+start and the arrangement never was, so "my window is in the right capsule but the wrong place in the
+row" left no evidence anywhere — the only way to answer it after the fact was to read the state file,
+which by then had been rewritten. Reported on WhatsApp after a sleep: the capsule was provably
+untouched (three `member` lines in a 49-hour session, none of them WhatsApp) and its slot could
+neither be shown to have moved nor shown to have held.
+
+`AppStore.noteOrderChanges` diffs each capsule's `order` against a snapshot rather than logging at
+each write, and that is the point: `order` is mutated from eleven functions and the whole reason the
+log exists is not knowing which one moved the window. A snapshot cannot miss a writer, including one
+added later. The labelled calls only *attribute* the change — `drag`, `file`, `unfile`, `setOrder`,
+`restore`, `stack`, `unstack`, `cluster claim`, `cluster release`, `place`, `prune` — and the sweep at
+the end of the refresh catches anything else as `unattributed`.
+
+Two things it must keep. **The snapshot is updated even when the trace level would drop the line**, or
+a stale row describes the next change against an arrangement two edits old. And **reordering is
+measured against the longest common subsequence**, not against absolute indices: one removal at the
+front of Main's 91-key row shifts every key behind it, which as absolute indices reads as ninety
+windows moving and buries the one line worth having. `orderDiffNamesWhatMoved` asserts exactly that,
+and A/B on it is unambiguous — with absolute indices, one key jumping the row is reported as five.
+
 **A `perf` line exists because misattribution is the normal failure.** "WindowDeck is making my
 machine slow" cannot be checked afterwards without a number, and the answer has three times been
 something else — the strip redraw rather than the engine tick, an `NSImage` rasterisation rather than
@@ -575,6 +596,34 @@ Not reachable by the self-test — it needs a live window server and a real AX c
 verified by A/B: with the old line the capsule built `[]`, with the new one
 `[com.openai.codex, com.jordanbaird.Ice]`.
 
+**The sweep's sort must be a *total* order, or the strip is a function of z-order.**
+`AXSweeper` sorted by application name then title, and two windows of one application can carry
+the **same** title — two Chrome windows on one page, a browser showing "New Tab" twice. Such a pair
+ties on both keys, `sorted(by:)` is not documented as stable, and `results` is built per application
+from `kAXWindowsAttribute`, which is **front-to-back**. So raising either twin moved it ahead of the
+other, and `windows` reordered itself on every raise.
+
+It surfaced through ⌘`. Measured from a live trace, in a capsule holding five Chrome windows two of
+which were identically titled:
+
+```
+focused=3750 → candidates [3750, 99, 3901, 104, 162] → start=1 → 99
+focused=99   → candidates [99, 3750, 3901, 104, 162] → start=1 → 3750
+```
+
+Strip-order cycling lands on the neighbour of where you stand, so the focused twin sat at index 0 and
+its sibling at index 1 for ever: ⌘` ping-ponged between the two and the other three windows were
+unreachable. Reported as "cmd ` alternates between 2 chrome windows instead of cycling through".
+
+Three things worth keeping. The window id is the third sort key, so the order is a function of the
+window *set* alone. This was invisible for any application whose windows are individually ranked —
+an arrangement pins them and no churn can be seen — and visible precisely because Chrome was
+**stacked**, which is what takes the members' own order keys away and leaves the pool order
+governing; a fixture that ranks its windows passes with the fix reverted, and the first version of
+`sweepOrderIsTotal` did exactly that. And the comparator is lifted out of the sweep as
+`AXSweeper.sorted` for the same reason: everything around it needs a live AX client and a real window
+server, and this is the part that was wrong.
+
 **A window's AX subrole can change when it is minimised.** Activity Monitor's main window reports
 `AXStandardWindow` normally and `AXDialog` once minimised, so a strict standard-window filter dropped
 it from every group the moment it was minimised — indistinguishable from closing it, and it took
@@ -681,6 +730,126 @@ builder is skipped (10 evaluations against 40 of the argument), but when the vie
 the builder runs every time (90 against 100). A tile whose title or focus changed would therefore pay
 the full cost anyway. Memoising the rasterisation is what actually removes it, and it belongs beside
 the icon cache it was defeating, invalidated by the same `forget(pid:)`.
+
+**And memoising the rasterisation only fixed half of it — the note above said "fixed" for a year while
+the model itself was still built per tile.** What `IconCache` removed was the *icons*; the array, the
+rank dictionary, the two sorts and a truncated title per candidate were still constructed for every
+tile on every redraw. Re-measured on a live session (44 windows, 6 groups, Main's arrangement holding
+71 keys): the strip redraw was **61% of the app's own CPU** while anything was changing, and
+`groupWithTargets` was **12% of that redraw and 75% of `slotView`** — the largest single app-code
+symbol inside it. Per Main tile it cost a 71-key dictionary, a `DeckGroup` copied by value, a sort
+whose comparator interpolated `"w\(id)"` **per comparison**, and then a second sort doing it again;
+about 14,000 String operations per redraw across the capsule.
+
+The result is **identical for every tile in a capsule**. Only `isSelf` varied, so the function takes
+the capsule now (`groupWithTargets(in:)`, one call per section in `drawnSections`) and the entry
+answers `isSelf(_:)` at menu-build time. Three things this must keep, and the first is the one that
+bites:
+
+* **Per *section*, never per view.** Hoisting it any further up loses which capsule is being acted on,
+  which is "the group on screen is not the group being acted on" — it would build clusters in a group
+  that does not hold the windows.
+* **`isSelf` is `members.contains(windowID)`, not `windowID ==`.** A cluster is entered through any
+  member, so it must be unselectable from all of them.
+* **`GroupWithTarget` is `Equatable`.** SwiftUI compares a non-`Equatable` field bitwise, and an
+  array's bits are one buffer pointer — so a freshly built list could never compare equal and every
+  tile carrying one counted as changed on every redraw, defeating the very mechanism the closure
+  measurement above relies on. Sharing the buffer and deriving `Equatable` are two halves of one fix;
+  either alone buys nothing.
+
+**A `DeckGroup` passed into a view is its whole arrangement, deep-compared.** `DeckGroup` is
+`Hashable` over six heap-backed collections, so `[DeckGroup]` is `Equatable` and SwiftUI *will* call
+`==` when diffing a tile. `assignableGroups` shared its buffer and was free until `groups` was
+reassigned — which the restore pass does on most ticks for five minutes — but `pinTargets:
+[store.pinTarget(for: window.id)]` allocated a fresh single-element array per tile per redraw, so it
+never took the buffer-identity fast path and deep-compared Main's 71-key `order` 44 times a redraw,
+unconditionally. Only `id` and `name` were ever read from any of them. `GroupChoice` is that pair, and
+the id has to stay exact: the membership checkmarks and the pin ticks key on it.
+
+`store.group(of:)` was also called three times per window tile, each scanning the member sets and
+returning a `DeckGroup` by value. Resolved once. Do **not** fold it into `sectionTint(section)`: a
+window's tint comes from the group it is *in* and a section's from the capsule it is *drawn in*, and
+those agree only because a window is drawn in exactly one capsule.
+
+**`sections()` was read twice inside one `body`.** Once to measure, once to draw, each rebuilding
+every capsule. Reading it once also removes a latent hazard, since the slots are handed back out by
+`section.items.count` and the two reads would misalign if they ever disagreed. Caching it in an
+`@ObservationIgnored` field would take the four calls a change makes down to one and is *not* done:
+`add`, `moveItem`, `combine`, `stackApp`, `setCollapsed`, `pin`/`unpin`, `pruneClusters`,
+`pruneDeadMembers` and `updateLaunchers` all mutate, and a missed invalidation leaves the strip stale.
+`trackLayoutInputs` must also keep reading `store.sections` whole rather than a hand-picked list of
+properties — reading it is what guarantees the observation covers everything that can change a width,
+and per the `@Observable` trap above a hand-list that misses one fails silently.
+
+**Raising a window is ~0.4s of blocked main thread, and it was on the click path.** Every step of a
+raise is synchronous IPC into the target application, bounded only by `AX.messagingTimeout`. Sampled
+across one click: **411 samples, 405 of them blocked** — 361 in `kAXRaiseAction` alone, then
+`kAXMain` 28, `kAXFrontmost` 14. The log shows that timeout binding routinely (Word, Excel, Outlook,
+Safari, Telegram and more, `took 50x ms on Accessibility`). While the main thread sits in
+`_AXMIGPerformAction` the hotkey handler's main-actor hop cannot run, the `flagsChanged` monitors
+cannot fire and nothing redraws — which is precisely the "it ignored my press" signature
+`scheduleRefresh` exists to prevent. `scheduleRefresh` kept the *refresh* off that path and left the
+more expensive half on it.
+
+The raise now runs on a **serial** `raiseQueue`. Four things are load-bearing:
+
+* **Serial, and one work item per raise.** The order inside a raise — the window element first, the
+  application after — is why the right window comes forward; concurrent items would interleave.
+* **`focusAll` enqueues its whole reversed loop as one item**, since it depends on the last activation
+  winning, which is what puts the cluster's designated member in front.
+* **`onFocusRequested` stays synchronous on main, and stays first.** It opens the 0.6s window in which
+  a stale server reading cannot overwrite the focus just asked for; deferring it is what made fast
+  cycling build its candidate list from stale focus.
+* **The refresh is scheduled from the completion**, so its timing is what it was when the raise
+  blocked: 0.12s after the window actually came forward, not 0.12s after asking.
+
+`close` and `minimize` are the same shape — two more round trips into a possibly-stuck app on the path
+of a button that was just clicked — and moved with it.
+
+One consequence is deliberate and is a trade, not an oversight. While the raise blocked, no refresh
+tick could run during it, so the strip never saw the pre-raise world; now a tick can land mid-raise
+and read the old frontmost window. The 0.6s optimistic-focus window covers the ordinary case — the
+measured raise is 0.4s — and beyond it, for an application stuck on Accessibility for seconds, the
+highlight lags until the raise lands instead of the whole strip freezing for the same duration. The
+worse of those two was the one that was shipping.
+
+**`restorePass` wrote `groups` on every pass whether or not anything bound.** Six assignments, all
+unconditional; the loop that fills them skips every already-bound slot and the `removeAll` usually
+removes nothing, so the writes were almost always identical values. `@Observable` fires on assignment
+regardless of equality, so each one rebuilt the strip — at roughly two refreshes a second, for the
+whole five-minute restore window, and longer, because `extendRestoreWindow` adds sixty seconds on
+every app launch while any group still holds an unmatched `savedMembers` reference. The perf log's
+per-minute CPU deltas step down exactly at t=300s: **~2.4 s/min during restore against ~1.0–1.2 s/min
+settled**, so this was roughly half the idle CPU of the first five minutes of every launch. Guard each
+assignment **separately** — a slot can bind its key while the row does not move, and one combined
+guard drops the write that did happen — and do not answer it with an early return, which is the
+"early returns must run the same post-processing" trap. `restorePassIsQuietWhenNothingChanged` asserts
+it through `withObservationTracking`, which is the only way to see a write that changes nothing, and
+it asserts a late arrival still binds so a guard that refused everything would not pass.
+
+**`pruneKnownRefs` sat below `pruneClusters`' early return, so most installs never reached it.** That
+guard returns when no group has a cluster — the common case — so `knownRefs` grew one entry per window
+ever seen for the life of the process, and `launcherBirthplace`, which walks the whole dictionary per
+windowless app per refresh, got slower with it. Evicting stale descriptions is not a cluster
+operation; it runs above the guard now. Its own `count > 400` threshold is checked *before* the live
+set is built, so the common case is one dictionary count.
+
+**`pruneDeadMembers` called `saveNow()` from inside its group loop, twice.** `saveNow` encodes the
+state, reads the existing file back, decodes it **in full** to decide whether the backup is safe, then
+writes twice — with six groups that was up to thirteen of those in one call, synchronously, on the
+main thread. One flag, one save at the end. The full decode itself is deliberate and stays: the backup
+is only written when the incoming state has groups *and* the existing file decodes with groups, and
+both halves are what stopped the file being wiped.
+
+**A comparator that builds its own key runs O(n log n) times, not n.** `applyManualOrder` called
+`rankKey` twice per comparison, each interpolating a fresh String, for a question with n distinct
+answers — and it runs for every capsule on each `sections()` build. `orderedByRecency` was worse in
+kind: `entry.windows.compactMap { rank[$0.id] }.min()` allocated an array per entry per comparison, on
+the ⌥Tab keypress path. Both score once per item into an array and sort on the offset.
+
+`groupWithTargets`'s own sort is now decorated with the build order as a tiebreak, which also makes it
+a *total* order — everything in it ties at `Int.max` in a capsule with no saved arrangement, and
+`sorted(by:)` is not documented as stable. Same trap as the sweep's comparator.
 
 **Counting samples is not counting stacks.** In that same profile the engine tick looked comparable to
 the redraw — 642 samples against 648. It was not: 478 of the tick's samples were a leaf blocked in
@@ -858,6 +1027,21 @@ accumulate one per closed window while an application keeps running, so `slotFor
 match put the launcher at the position of a long-gone window instead of the one just closed —
 contradicting the rule that a launcher holds *that window's* exact position.
 
+**And `slotFor` skipped Main entirely, so no launcher in Main ever held one.** It read the capsule's
+dead `memberIDs`, and Main has none — its windows are the complement — so a launcher there fell back
+to `p<bundleID>`, a key no arrangement holds. Unranked, `applyManualOrder` swept it to the end of the
+capsule, so closing a window in Main made its icon jump across the row; opening one jumped it back,
+because `placeInArrangement` already hands the arriving window the dead `w<id>` the launcher could not
+use. Reported on Spotify, and it reads as two glitches when it is one.
+
+Main is answered from its **own arrangement** rather than from `knownRefs`: a launcher's position *is*
+an order key, so the dead `w<id>` the closing window left in `order` — which `pruneDeadMembers` keeps
+for exactly as long as the application runs — is the thing being looked for. It also bounds the walk
+to the length of the row instead of to every window ever seen, which matters, because this runs once
+per capsule on each of the four `sections()` calls a redraw makes.
+`launcherKeepsItsWindowsPlace` asserts both paths, since the named-capsule half was always correct and
+is what the Main half must not drift from.
+
 **The capsule you acted on outranks the window that holds focus.** `activeGroup` checked the focused
 window first, so clicking Work's launcher while focused on a Main window left Main active and the new
 window opened there — the spec's "clicking a capsule's launcher makes that capsule active" silently
@@ -926,6 +1110,31 @@ says nothing about has no slot today either — mid-restore, most obviously — 
 freeze it at the end of the row, which is the thing being prevented. Verified against a copy of the
 live state file: both clusters adopted, every group, pin, stack and setting unchanged.
 
+**Every item kind the strip draws needs a branch in `moveItem(_:from:to:)`, or the drag is a silent
+no-op.** It matched `w` and `p` and nothing else, so an app stack (`s<bundle>`) and a cluster
+(`c<uuid>`) fell through every branch: the drop landed, `performDrop` returned `true`, the tile
+un-faded, and nothing happened. A stacked application could therefore not be moved out of its capsule
+by any means short of unstacking it first — reported on VS Code, stacked in Main and undraggable to
+Actelligent.
+
+The cluster half of it arrived with the cluster's own order key. Before that a cluster ranked by its
+lead member, so a cross-capsule drag called `add` on that one window and quietly left the rest behind
+— the same fault wearing a symptom that looks like a different bug, which is why only the stack was
+reported.
+
+A tile standing for several windows moves **all** of them, and keeps its shape on arrival: the stack
+is stacked in the capsule it lands in, the cluster travels whole. Three orderings are load-bearing.
+The stack's windows are filed **before** `stackApp`, which takes its leftmost member's slot and has
+nothing to find otherwise — the unranked-stack trap `stackApp` already documents. The cluster's slot
+is handed back with `releaseClusterSlot` **before** its members leave, or `c<uuid>` stays in an
+arrangement that no longer holds the cluster, a dead key nothing can rank by. And only *live* members
+are filed: a dead cluster id is retained while its app runs, but filing one mints an order key for a
+window that is not on the row, which `placeInArrangement` refuses to do everywhere else.
+
+The source keeps its own stack **rule**. "VS Code is stacked in Main" is a standing instruction about
+that capsule rather than a description of the windows currently in it, so dragging them away is not a
+request to revoke it, and the next VS Code windows opened in Main fold as before.
+
 **A window filed by hand was never given a place, so it followed its siblings around for ever.**
 `flushPendingCaptures` gives a slot to a window that *opened* in a capsule; nothing gave one to a
 window moved there from the tile menu or dragged in from another capsule, so `add(_:to:)` wrote
@@ -979,6 +1188,125 @@ an entry still waiting for its window is described in its own place. Three thing
 `orderSurvivesAStaggeredRestore` and `arrangementDoesNotDriftAcrossRelaunches` cover it, and each half
 was verified by A/B — reverting the placement fails nine checks, reverting the snapshot fails two.
 The reverse-arrival case is the sharpest of them: appending gets it exactly backwards.
+
+**An application's home capsule must be read from what a capsule *holds*, not from what has bound
+yet.** `appHomes` records "every window of this application lives in that capsule" so a reboot can put
+windows back where an exact-title match cannot, and it refuses to record anything for an application
+spread across several capsules — that refusal was asked of the live `memberIDs` alone, which makes the
+answer a function of *when* it is asked. During a restore one capsule's windows bind on the first pass
+while another's, whose titles came back different, never bind at all, so for that pass an application
+named by three capsules looks as though it lives in the one that bound. The home is then written to
+disk and read on the next launch, before anything has bound at all, and the rule files unclaimed
+windows into it.
+
+Measured on Chrome: saved in Actelligent, Rooming and Claude Switcher, recorded as living in Claude
+Switcher, and five windows the user had stacked in **Main** filed out of Main 1.2s after launch —
+
+```
+11:43:17.979 member  file window 707 into Claude Switcher (now 2 members)
+11:43:17.980 member  window 707 (com.google.Chrome) sent to its app's home capsule
+```
+
+— which reads as neither a membership bug nor a grouping bug, because what the user sees is that
+`foldAppStacks` has nothing left to fold and **the stack's icon is simply not on the strip**. Main is
+where this bites and only Main: its membership is the complement of everyone else's, so a window the
+user deliberately keeps there is indistinguishable from one nothing has claimed, and it is the only
+capsule whose windows can be taken without a member reference being overwritten.
+
+An unmatched `savedMembers` reference is exactly "this capsule holds a slot for a window of this
+application that has not come back", so ambiguity is judged from the live members and those references
+together. The cost, accepted: a saved reference that will never match again keeps its application
+ambiguous for good, so that application never gets a home. That is the right way round to be wrong —
+the rule only ever fires on a window nothing claims.
+
+**A capsule keeps its written-down claim when a window leaves it, and Main can never argue back.**
+`add(_:to:)` cleared the other capsules' `memberIDs` and their order key and stopped there — so the
+capsule the window left kept its `savedMembers` reference, which is the *only* description of
+membership that survives a relaunch. Three consequences follow from one leftover, and together they
+form a loop that cannot break on its own:
+
+* the capsule takes the window back at the next launch, since restore matches that reference against
+  the returning window;
+* `noteAppHomes` counts live members **and** unmatched references alike, so the leftover votes for
+  that capsule as the application's home — and Main cannot vote against it, because Main's membership
+  is the complement and is written nowhere;
+* the home rule then files the next unclaimed window of the application there, which makes the claim
+  live again, which renews the reference.
+
+Measured on WhatsApp. Actelligent held references for `‎WhatsApp` (id 12846) and `‎Zhao Cheng -
+WhatsApp voice call` while Main's arrangement held the window's slot at index 16; `appHomes` named
+Actelligent; and on every launch the window was drawn in Main and taken out of it nine milliseconds
+later —
+
+```
+11:32:51.923 order   Main [restore] … +w12846(net.whatsapp.WhatsApp)@16
+11:32:51.932 order   Main [place]   -w12846(net.whatsapp.WhatsApp)@16
+11:32:51.935 member  window 12846 (net.whatsapp.WhatsApp) sent to its app's home capsule
+```
+
+Reported as "why is WhatsApp relaunched in Actelligent, wasn't it previously in Main".
+
+`releaseSavedClaims` tears the reference up in `add` and in `remove`, **at most one per capsule, id
+before title** — a reference takes at most one window when restoring and dropping them has to be the
+mirror of that, or two Chrome windows both titled "New Tab" cost the capsule both slots when one
+window moved. The exact-title arm is still needed beside the id arm: ids mean nothing across a boot,
+and a reference that would claim this window at the next launch is a claim on a window the user has
+just placed elsewhere, whichever window it was written for.
+
+**That is necessary and not sufficient, and the second half is the interesting one.** Any *other*
+leftover reference of the same application goes on electing the capsule — the one measured here was
+the voice-call window, whose title can never occur again, so no restore can ever match it off and it
+votes forever. The home rule therefore also refuses a window **Main's own arrangement already has a
+place for** (`mainHasAPlace`): the rule exists for a window the app cannot otherwise put anywhere, and
+a slot in Main's arrangement is the record of Main having drawn that window when the file was last
+written. That is a placement, and the rule must not overrule one. Matched the way restore matches —
+same id, or same app and the very same title — never loosely, or one window of an application would
+vouch for its siblings.
+
+Two dead ends worth not repeating. **Judging a home from live members alone is not available**: an
+application returning after a reboot under a title nothing matches has no live member anywhere either,
+which is the one case the rule exists for — `appReturnsToItsCapsuleAfterAReboot` fails on it, and the
+two situations are the same data. And **the stale references cannot be purged by inference**: measured
+on the live file, "drop a claim that Main's saved arrangement also names" would have stripped 22 of
+Actelligent's 115 claims and both of Study's, because `orderSnapshot` keeps unbound saved slots in
+place for ever, so Main's arrangement accumulates keys for windows that left long ago. Existing
+leftovers were repaired by editing the state file directly, once, with a copy kept aside.
+
+`aCapsuleLosesItsClaimWhenTheWindowLeaves` covers both halves. A/B: without `releaseSavedClaims` three
+checks fail, without `mainHasAPlace` one does — and that one is the whole report, so neither half is
+optional.
+
+**A recorded home must not outlive every trace of the app it names, and nothing purged it.**
+`noteAppHomes` only ever revisits a bundle ID it finds in some capsule's `memberIDs` or `savedMembers`
+*this pass* — so once an app has neither, anywhere, it drops out of that scan for good and its old row
+in `appHomes` is never touched again. It was written once, correctly, and then survived indefinitely:
+moving the app's last window to Main clears every trace of it from the groups but leaves the cached
+home standing, because the removal and the cache both only ever update bundle IDs they currently see.
+
+Measured on WhatsApp: `state.json` named Actelligent as its home with **zero** live members and **zero**
+saved references for that bundle anywhere in the file — the entry was orphaned, not wrong when written.
+It surfaced through a sleep/wake gap: the window had genuinely been living in Main for hours, sitting
+there unclaimed exactly as intended, until the machine slept long enough that the sweep lost sight of it
+entirely (`0 windows` for over an hour). On wake the window reappeared looking like a fresh, intent-free
+arrival, the ordinary "already claimed" checks all passed since nothing currently placed it anywhere,
+and the stale `appHomes` row was the only thing left to answer — sending it back to a capsule it had
+left possibly days earlier. Reported as "why did WhatsApp jump to Actelligent" with no drag behind it.
+
+The fix is symmetrical with the read side: after the existing loop updates every bundle ID `noteAppHomes`
+found this pass, a second pass drops any `appHomes` key that was **not** found at all —
+`appHomes.keys.filter { seen[$0] == nil }`. Distinguishing "not seen" from "seen but ambiguous" matters:
+`seen[bundleID]` is `UUID??`, and an ambiguous app is `.some(.none)` — already handled and cleared by the
+first loop — while an app with no trace anywhere is `.none` outright, which is what the filter checks
+for. Purging the wrong one (ambiguous) would be redundant; purging neither is the bug. Both `add(_:to:)`
+and `noteWindowRefs` call `noteAppHomes()`, so in a live session this self-heals within one refresh tick
+of the app's last reference disappearing — the entry cannot outlive its support by more than a moment
+once something is looking.
+
+`anOrphanedAppHomeIsPurged` reaches this without a real reboot: record a home with `add(_:to:)`, then
+`add(_:to:)` the same window straight to Main — which is what a manual drag or a capture correction
+looks like — and confirm a later unclaimed window of that bundle is not pulled back into the capsule it
+just left. A/B verified: disabling the second pass reproduces the exact failure, the window landing back
+in the vacated capsule instead of Main.
 
 ## Design decisions and why
 
@@ -1363,6 +1691,48 @@ the 44pt tile leaves room for, rather than a small glyph and a small number with
 
 **Titles only appear when they disambiguate** — an app with one open window renders icon-only.
 
+**The peek is a gesture on the panel, and the panel is sometimes only a chip.** `panelHover` never
+asked whether the panel was expanded, so resting on the collapsed title chip already escalated to the
+full-size peek — and it was unreachable in every mode that had it, because `thumbnailDelay` replaces
+the chip 150ms after it appears. The one mode where the chip *stays* is title-only, and that mode's
+whole promise is that Screen Recording is never requested.
+
+`PreviewMode.titleAndPeek` is that missing combination: the chip, and nothing between it and the
+window drawn at full size where it really sits. Making `.off` peek instead would have been one word
+and is the wrong word — it silently starts requesting a permission from everyone who chose that mode
+to avoid it, and `appStackTitleOnly` asserts the promise. Adding a case is safe for the same reason
+adding an `OrderRef` case is: the raw value is new, and `PreviewMode`'s decode is already lenient, so
+an older file simply never names it.
+
+The trap it walked into on the way is the negative form. `wantsThumbnail` read `self != .off`, which
+sweeps in every case added later — so the new mode expanded to a thumbnail after 150ms and behaved
+exactly as `.thumbnailAndPeek`, with every peek assertion still passing. Both halves are listed case
+by case now, and `chipPeeksWithoutAThumbnail` fails on either one alone.
+
+**The peek is bordered so it reads as a picture, and the border may not touch the frame.** Without
+one, a peek over a buried window is indistinguishable from the window having actually come forward —
+which is the one thing it has not done. A 2pt white edge says "this is a preview"; it goes when you
+click, because the overlay does.
+
+The constraint is that the panel is set to the window's *own* screen rect and the illusion holds only
+while the image is exactly there. So the border is `strokeBorder` — which insets by half the line
+width — inside the existing bounds, never `stroke` (straddles the boundary) and never padding or an
+outset (grows the frame). Either of those draws the picture a point or two off its own window, which
+shimmers at the edges precisely when something is behind it to disagree with.
+
+Two smaller calls. The corners are rounded to 10, the standard macOS window radius, because the
+capture is the window alone and carries its rounded corners as transparent pixels — a square border
+would cut across them and hang in space at each corner. And there is a 1pt dark hairline immediately
+inside the white one: a large share of what gets peeked is a white document, on which a white line is
+invisible. That is the same rule the strip's dots follow — contrast against what is directly
+underneath, not one colour per meaning.
+
+`peekSitsExactlyOnItsWindow` guards the frame, which is the half that can be wrong silently;
+appearance is not reachable from the harness. Its fixture is derived from `visibleFrame` rather than
+written down, because a literal rect tall enough to look like a real window ran off the top of a
+laptop display and **AppKit silently constrains a panel back onto the screen** — so the first version
+failed on its own fixture. A real window's rect is on screen by definition.
+
 **Preview freshness is the caller's choice.** Hover demands images under 3s old; the switcher accepts
 10 minutes. One shared cache, two tolerances — a single constant cannot serve both. Captures happen
 when a window *loses focus* (its content is final then), so there is no polling loop.
@@ -1385,6 +1755,35 @@ before the first tap. Each panel records `NSEvent.mouseLocation` when it appears
 until the pointer has actually moved more than 4pt. Releasing the modifier still commits, exactly as
 ⌘Tab does, so the pointer is for picking *while holding* rather than a second way to leave the panel
 open.
+
+**A hover the *content* moved into is not a hover, and both switcher panels treated it as one.**
+Each keeps the selection ring on screen with `proxy.scrollTo(id, anchor: .center)` on every selection
+change, and each lets the pointer move the selection. Together they are a feedback loop: a wheel notch
+slides a new cell under a resting cursor, that cell's `onHover` fires, the selection jumps to it, the
+list re-centres on it, another cell arrives under the cursor. The list snaps back on every notch and
+cannot be scrolled at all. Reported on ⌥Tab as "I can't scroll, it sticks to the cursor". The same loop
+runs from the keyboard — hold the modifier with the cursor anywhere over the panel and each tap scrolls
+the selection into view, which slides a cell under the cursor, which drags the selection straight back.
+
+`PointerGate` answers two questions with two thresholds, and the second is the one that is easy to get
+wrong. *Has the pointer moved since the panel appeared* is the existing 4pt guard against a cell that
+opens under the cursor seizing the selection before the first tap. *Has the pointer moved since the
+hover this panel last acted on* is **exact**: content sliding under a stationary cursor reports the
+identical screen point, so equality is the whole test. A 4pt threshold there fails the other way —
+crossing into the next cell can be two points, `onHover` fires once on entry and a rejected hover is
+never retried, so the selection would stop following a slow drag.
+
+**And the scroll-into-view is for the keyboard only.** It exists so a keyboard step past the last
+visible row scrolls rather than running off the bottom; a hover has the cell under the cursor by
+definition, so re-centring it does nothing but pull the content away from the pointer — reported
+straight after the fix above as "it scrolls automatically based on my cursor position, I don't like
+that". `selectionCameFromPointer` is set immediately **before** every write to `selection` and never
+cleared afterwards: `onChange` fires on the next view update rather than on the assignment, so clearing
+it after the write is a race. `select(_:)` sets it, `advance(_:)` and both opens clear it.
+
+Clicking is unaffected either way: `onTapGesture` commits the cell it is on, whatever the ring is doing.
+The decision is lifted out of the panels because they need a real pointer and a run loop, and this is
+the part that was wrong — the same reason `AXSweeper.sorted` sits outside the sweep.
 
 **The switcher has no motion whatsoever.** Reordering between opens is suppressed by assigning
 candidates inside `withTransaction(Transaction(animation: nil))` — per-view `.animation()` modifiers
@@ -1414,6 +1813,35 @@ arbitrary precisely when it most needs to be stable.
 literal `1` with a comment explaining that index 0 is the window you are already in. True for MRU,
 false for strip order, and nothing connected the two. `cycleStartIndex(_:reversed:)` now answers it
 per mode — the neighbour of where you stand, wrapping, when the order is fixed.
+
+**The app-only cycler's two orders are two shortcuts, not one shortcut plus a setting.**
+`cycleAppWindows` and `cycleAppWindowsInOrder` cycle the same windows — the frontmost app's, within the
+capsule — in most-recently-used and strip order respectively, each hardcoded rather than reading the
+stored `cycleOrder` setting, so both can be bound and used independently in the same session.
+`cycleGroupWindows` (⌃` by default) is deliberately unchanged and still follows `cycleOrder` — splitting
+it the same way would change what an existing binding does for anyone who already has it set, and
+nobody asked for that; only the app-only cycler was asked to become two keys.
+
+`cycleCandidates(appOnly:order:)` and `cycleStartIndex(_:reversed:order:)` take the order as an
+argument now, defaulting to the stored setting when the caller has none — which is what lets
+`cycleGroupWindows` keep working unchanged while the two app-only actions pass their own. No enum case
+was added to `CycleOrder` and no field was removed from `PersistedState`; this is additive.
+
+Splitting the trigger into two actions surfaced a bug that already existed with just `cycleGroupWindows`
+and `cycleAppWindows` sharing one `Mode`: `SwitcherController` decided whether a press was "cycling" or
+"a different switcher" by comparing `Mode` (`.windows` vs `.entries`), so a press of one *window* action
+while a different window action's session was open fell through to "cycling" and advanced that session
+with the wrong candidate list and the wrong order. With three actions now sharing `.windows` this was
+far more likely to be hit — holding ⌘\` open and tapping ⌥⌘\` would have silently continued the ⌘\`
+session in ⌥⌘\`'s order. Fixed by tracking `activeAction: ShortcutAction?` alongside `mode` and comparing
+the action, not the mode, which subsumes the old check (different mode implies different action) and
+adds the case it was missing. The same identity had to reach `handleRelease`: holding one cycler's key
+(repeat armed) and tapping a different one commits the first and opens a session for the second, and
+Carbon still delivers the first key's own release afterwards — a bare `stopRepeat()` there would kill
+the *second* session's live repeat. Guarded with `action == activeAction`. Not reachable by the
+self-test, which cannot drive real key-hold timing — needs a hand check, not yet done as of this
+writing: bind both app-only actions, hold one open, tap the other, and confirm the second's own order
+and panel take over rather than the first's session merely advancing.
 
 **Cycling is scoped to the capsule you are standing in, and that is no longer a question.** A window
 is drawn in exactly one capsule, so "which capsule am I in" has one answer, taken from the focused
@@ -1500,6 +1928,37 @@ content is the only discriminator; a 92×24 strip of a 16:10 window showed a hor
 which is why the tile is the switcher's 158×122. It wraps to no second row on purpose: a second row
 pushes the first one upward as the panel grows, so the tile being reached for moves while it is being
 reached for. Scrolling sideways leaves every tile where it was.
+
+**The all-groups panel hovers with the strip's own `HoverController`, not one of its own.**
+An icon in that panel is a single window, exactly like a strip tile, so it reports the same
+`(window, entering, frame)` and gets the same title → thumbnail → peek escalation. A second
+controller would be a second set of timers with a second answer to "is the pointer already
+scanning", which is the state `StripWarmth` exists to keep single — and sliding from the strip up
+into the panel would re-impose the full delay halfway through one continuous sweep. Each icon
+carries its **own** `@State` frame (`HoverAnchor`, the shape `EntryTile` uses): one frame per row
+would be overwritten by whichever icon laid out last and every preview would rise from the same
+place. `.help()` came off the icons with it — its ~1.5s system delay is precisely what the title
+chip replaces, and the chip still appears with `previewMode = .off`.
+
+Three things this needed beyond the callback, and each is a real failure rather than tidying:
+
+* **The panel dropped from `.popUpMenu` (101) to level 4.** The preview is at 5 — deliberately below
+  the menu layer, so context menus do not open behind it — so at 101 the all-groups plate drew over
+  the very thumbnail its own icon had asked for. Level 4 still floats above the strip (3) and above
+  ordinary windows, and context menus from the panel are at the menu layer and still come forward.
+* **`hide()` must tell the preview to go.** Ordering a window out delivers no hover exit to the views
+  inside it, so a preview opened from a row outlived the row — the panel is dismissed by a click
+  elsewhere or by Escape, neither of which touches the icon.
+* **A commit from the panel has to close the panel explicitly.** `AllGroupsPanel`'s dismissal monitor
+  is `addGlobalMonitorForEvents`, which by definition never sees an event delivered to *this*
+  application — and the preview panel is ours. So clicking the thumbnail focused the window and left
+  the panel standing. `hover.onCommit` moved from `AppDelegate` into `DeckController` for this, and
+  routes through the `onActivateWindow` that was already doing the focusing.
+
+`layout()` gained a clamp to the top of `visibleFrame` at the same time. It cannot fire for a strip
+tile, which sits at the bottom edge; it exists for an icon high up the all-groups panel with many
+groups open, and the caption's fixed position — the invariant that whole function is written around —
+holds in every case where the clamp does not bite.
 
 **One skin for every panel: the `.popover` plate.** The hover preview, the app-stack list and the ⌃`
 switcher all answer the same question — which window do you want — and they came up in two different
@@ -1593,7 +2052,7 @@ an empty group showing nothing looks like a badge that failed to render.
 WINDOWDECK_SELFTEST=1 WINDOWDECK_STATE_DIR=/tmp/wdtest ./build/WindowDeck.app/Contents/MacOS/WindowDeck
 ```
 
-~890 checks, about a second, covering persistence (legacy files, the one-capsule migration, a changed
+~1,038 checks, about a second, covering persistence (legacy files, the one-capsule migration, a changed
 field type degrading rather than wiping the file, round-trips), ordering, restore matching, membership
 moves, capture of new windows, pruning, clustering, app stacks, switcher candidate ordering and scope,
 section building and layout. It **refuses to run without `WINDOWDECK_STATE_DIR`**, so it can never
@@ -1720,9 +2179,53 @@ the moment the movement was least obvious. Nothing animates now.
   tick does a full AX scan only every 6th tick, as designed. Profiling a settled 33-minute-old process
   measured 5.2% then 6.3% and split it: ~79% of the app's own CPU was the strip redraw, of which the
   `menuSized` N-squared rasterisation above was the bulk, and only ~1 point was the engine tick's real
-  compute. Fixing the icons should remove roughly half. What is *not* yet explained is why the strip
-  redraws as often as it does — a redraw follows every `refresh()`, and whether every one of those
-  reflects a genuine change has not been checked. Measure before assuming a regression.
+  compute. The open question — *why* the strip redraws as often as it does — has one answer now:
+  `restorePass` wrote `groups` on every pass whether anything bound or not, which is a redraw about
+  twice a second for the first five minutes of every launch. Whether the settled redraw rate reflects
+  genuine change is still unchecked. Measure before assuming a regression.
+
+### Measured, and deliberately not done yet
+
+Each of these was measured on a live session and left alone because the fix carries regression risk
+the self-test cannot reach — it needs a real window server and a real AX client. They are recorded so
+the measurement does not have to be repeated:
+
+- **The AX sweep describes applications one at a time.** From the log, 3,874 sweeps exceeded the
+  250ms budget: **p50 546ms, p90 1.9s, p99 5.1s, max 10.7s**. With ~22 apps and ~10 routinely hitting
+  the 500ms timeout, the 10s backoff staggers their expiries so a third come off it on any given
+  sweep. It is off the main thread, so the cost is *staleness*, not a hang — a new window cannot be
+  filed until its description lands. Ten independent 500ms waits in parallel is ~500ms, not 5s. The
+  risk is the merge: `lastWindowsByPID`, `backoff`, `newlyStandard` and `sawWindow` are queue-confined
+  and `describe` takes two of them `inout`, so each worker needs its own locals merged back **in index
+  order**, or `newlyStandard`'s "a window already seen as standard stays accepted" rule becomes
+  order-dependent and Activity Monitor's minimised dialog starts flickering off the strip again. The
+  note about serialising sweeps is about two *sweeps*, not two apps within one.
+- **`currentAppRefs()` does LaunchServices XPC on the main thread every full refresh** — measured 116
+  samples, 76 of them blocked, in `_LSCopyApplicationInformation` under `activationPolicy`. Its
+  comment claims one array walk; each of `activationPolicy`, `isTerminated`, `isHidden` and
+  `localizedName` can fault dynamic properties over XPC per process. Caching it means observing
+  launch, terminate **and hide/unhide**: ⌘H fires no launch notification, and a stale `isHidden` of
+  false walks straight back into "hiding an app made every one of its windows vanish from the strip".
+  `activationPolicy` also genuinely changes at runtime — this app flips it around the settings window.
+- **The window server is queried 2–3× more often than needed.** Benchmarked here: on-screen list
+  1.01ms, unfiltered 2.88ms; together **~1.1% of a core**. `tick()` computes exactly the on-screen id
+  set and frontmost id in `onScreenState()` and then throws it away, and `sweepFinished` re-queries
+  both 300ms–2s after the query that asked for the sweep. Reusing a snapshot must publish `created:
+  []` and must **not** overwrite `knownWindowIDs`, or a window that opened during the sweep is never
+  seen as new and lands unfiled; and the two-query split itself is load-bearing, since only the
+  on-screen list has valid front-to-back ordering.
+- **`isFrontmostFullscreen` makes an unbounded AX call on every refresh** (two, when the focused
+  window is not in `lastKnownWindows`). Measured small here — 12 samples, 11 blocked — and the perf
+  heartbeat's drift is a clean 60.00s median and p90, so `boundMessagingTimeouts` is holding. The
+  exposure is 0.5–1.0s whenever the frontmost app is one of the stuck ones. Caching it on focus alone
+  is wrong: the green button and ⌃⌘F make a window fullscreen without a focus change, so it would also
+  have to invalidate on `activeSpaceDidChangeNotification`.
+- **Smaller allocation churn, all measured at ~50 sample-ms per 20s combined**: `DeckItem.appKeys`
+  builds a `Set` of interpolated strings on every access and `sharesApp` builds two per call, inside
+  `applyManualOrder`'s scan; `slotKey(forWindow:in:)` rebuilds the whole `clusterSlots` dictionary for
+  a single lookup, once per window in `AllGroupsPanel`; `stackWindowsByRecency` builds a rank
+  dictionary from the whole 200-entry `mruOrder` per app-stack tile per redraw, identical every time.
+- **Dead code:** `WindowEngine.onScreenWindowIDs()` and `AppStore.visibleWindows` have no callers.
 - **No type-to-search in the switcher.** Searchable window switching was an original motivation and is
   the biggest capability still missing.
 - **The engine still polls** at 0.5s rather than using `AXObserver` events. Event-driven would take

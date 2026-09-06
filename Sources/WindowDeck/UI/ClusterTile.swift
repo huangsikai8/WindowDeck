@@ -22,6 +22,10 @@ struct ClusterTile: View {
     let onHover: (Bool, CGRect) -> Void
 
     @State private var isHovering = false
+    /// ⌘-click: open the titles list for whatever this tile stands for, with no
+    /// hover delay. The delay exists to stop a panel firing on a pointer merely
+    /// crossing the bar, and a modifier-click has already settled that.
+    var onShowList: ((CGRect) -> Void)?
     @State private var frame: CGRect = .zero
 
     /// Sizes come from the strip that is drawing this tile, so every tile in the
@@ -52,7 +56,19 @@ struct ClusterTile: View {
     }
 
     var body: some View {
-        Button(action: onActivate) {
+        // Read at click time rather than tracked: `NSEvent.modifierFlags` is the
+        // live state, and a SwiftUI Button action carries no event of its own.
+        Button(action: {
+            // A force click has already opened the list from the window monitor,
+            // and its release arrives here as an ordinary click — so it is
+            // swallowed rather than raising the window behind the list.
+            if ForceClick.consumeSuppression() { return }
+            if NSEvent.modifierFlags.contains(.command), let onShowList {
+                onShowList(frame)
+            } else {
+                onActivate()
+            }
+        }) {
             ZStack(alignment: .bottomTrailing) {
                 stack
                 countBadge
@@ -106,14 +122,20 @@ struct ClusterTile: View {
     /// cluster of two sat 6.4pt left of its own tile at 1.15x, which is a third of
     /// its margin, and it read as the tile being wrong rather than the icons.
     private var stack: some View {
-        ZStack {
+        // Both resolved once. `stackStep` runs the whole `clusterRoom` →
+        // `plainInkShare` → `sqrt` solve, and the two axes were read separately
+        // inside the loop, so it was solved twice per icon; `shown` allocates a
+        // prefix array on every access and was read again by `step`.
+        let shown = self.shown
+        let stackStep = self.stackStep
+        return ZStack {
             ForEach(Array(shown.enumerated().reversed()), id: \.offset) { index, member in
                 if let icon = member.icon {
                     Image(nsImage: icon)
                         .resizable()
                         .frame(width: iconSize, height: iconSize)
-                        .offset(x: step(index) * stackStep.width,
-                                y: step(index) * -stackStep.height)
+                        .offset(x: step(index, of: shown.count) * stackStep.width,
+                                y: step(index, of: shown.count) * -stackStep.height)
                         .shadow(color: .black.opacity(0.25), radius: 0.5, x: -0.5, y: 0)
                 }
             }
@@ -124,8 +146,8 @@ struct ClusterTile: View {
     /// How far this icon sits from the middle of the stack, in steps. Symmetric
     /// about zero, so the stack is centred whatever its depth — on both axes,
     /// since it now travels up as well as across.
-    private func step(_ index: Int) -> CGFloat {
-        CGFloat(index) - CGFloat(shown.count - 1) / 2
+    private func step(_ index: Int, of depth: Int) -> CGFloat {
+        CGFloat(index) - CGFloat(depth - 1) / 2
     }
 
     private var countBadge: some View {

@@ -62,6 +62,11 @@ struct PersistedGroup: Codable {
     /// a stack is a rule about an application — and "Chrome is stacked here"
     /// means exactly the same thing after a relaunch as before one.
     var stackedAppBundleIDs: [String]
+    /// How each stacked application's windows were arranged when it was stacked.
+    /// Plain `w<id>` order keys, so nothing new reaches the file's shape — a
+    /// dictionary of string arrays, added rather than changed, which is the safe
+    /// half of the persistence contract.
+    var stackedOrder: [String: [String]] = [:]
 
     init(
         id: String,
@@ -74,10 +79,12 @@ struct PersistedGroup: Codable {
         order: [OrderRef] = [],
         clusters: [PersistedCluster] = [],
         pinnedAppBundleIDs: [String] = [],
-        stackedAppBundleIDs: [String] = []
+        stackedAppBundleIDs: [String] = [],
+        stackedOrder: [String: [String]] = [:]
     ) {
         self.pinnedAppBundleIDs = pinnedAppBundleIDs
         self.stackedAppBundleIDs = stackedAppBundleIDs
+        self.stackedOrder = stackedOrder
         self.id = id
         self.name = name
         self.colorIndex = colorIndex
@@ -114,6 +121,7 @@ struct PersistedGroup: Codable {
         clusters = container.lenient([PersistedCluster].self, .clusters) ?? []
         pinnedAppBundleIDs = container.lenient([String].self, .pinnedAppBundleIDs) ?? []
         stackedAppBundleIDs = container.lenient([String].self, .stackedAppBundleIDs) ?? []
+        stackedOrder = container.lenient([String: [String]].self, .stackedOrder) ?? [:]
     }
 }
 
@@ -141,6 +149,8 @@ struct PersistedState: Codable {
     var switcherHoldDelay: TimeInterval = 0.18
     /// What order the window switcher lists candidates in.
     var cycleOrder: CycleOrder = .recentlyUsed
+    /// Whether ⌘` and ⌥Tab draw a grid of tiles or a vertical list of titles.
+    var switcherStyle: SwitcherStyle = .grid
     /// Keep app cycling inside the capsule the focused window is in, even when
     /// the app has other windows elsewhere on the strip.
     var appCycleStaysInGroup: Bool = true
@@ -157,6 +167,22 @@ struct PersistedState: Codable {
     /// binding is simply an absent key. This counter makes each new batch a
     /// one-time offer: seeded once, then never again.
     var shortcutSeedVersion: Int = 0
+    /// Which capsule each application's windows belong to, by bundle id.
+    ///
+    /// The one thing a reboot destroys that nothing else recovers. Membership is
+    /// restored by app + exact title, and for an application whose title is not a
+    /// document — Outlook names its main window after the selected folder, Slack
+    /// after the workspace, browsers after the page — that match is a coin flip
+    /// on what the application happens to reopen showing. Measured: Rooming's
+    /// saved Outlook entry was `Untitled • …`, an unsent draft, and after a
+    /// restart Outlook came back with two main windows named after folders. There
+    /// was nothing for the matcher to bind, and the capsule simply lost the app.
+    ///
+    /// A bundle id means the same thing after a reboot as before one, which is
+    /// what makes this recoverable at all. Only *named* capsules are recorded —
+    /// Main is where a window goes when nothing claims it, so an entry naming
+    /// Main would say nothing the default does not already do.
+    var appHomes: [String: String] = [:]
     /// System boot time when this file was written, as seconds since the epoch.
     ///
     /// `CGWindowID`s are only meaningful within one boot. Comparing this against
@@ -180,16 +206,20 @@ struct PersistedState: Codable {
         deckScale: Double = 1,
         switcherHoldDelay: TimeInterval,
         cycleOrder: CycleOrder = .recentlyUsed,
+        switcherStyle: SwitcherStyle = .grid,
         appCycleStaysInGroup: Bool = true,
         shortcuts: [String: Shortcut],
         shortcutSeedVersion: Int,
         showRunningApps: Bool,
+        appHomes: [String: String] = [:],
         bootTime: Double
     ) {
         self.showRunningApps = showRunningApps
+        self.appHomes = appHomes
         self.bootTime = bootTime
         self.switcherHoldDelay = switcherHoldDelay
         self.cycleOrder = cycleOrder
+        self.switcherStyle = switcherStyle
         self.appCycleStaysInGroup = appCycleStaysInGroup
         self.clampZoomedWindows = clampZoomedWindows
         self.hideInFullscreen = hideInFullscreen
@@ -274,12 +304,14 @@ struct PersistedState: Codable {
         switcherHoldDelay = container.lenient(TimeInterval.self, .switcherHoldDelay)
             ?? fallback.switcherHoldDelay
         cycleOrder = container.lenient(CycleOrder.self, .cycleOrder) ?? fallback.cycleOrder
+        switcherStyle = container.lenient(SwitcherStyle.self, .switcherStyle) ?? fallback.switcherStyle
         appCycleStaysInGroup = container.lenient(Bool.self, .appCycleStaysInGroup)
             ?? fallback.appCycleStaysInGroup
         shortcutSeedVersion = container.lenient(Int.self, .shortcutSeedVersion)
             ?? fallback.shortcutSeedVersion
         showRunningApps = container.lenient(Bool.self, .showRunningApps)
             ?? fallback.showRunningApps
+        appHomes = container.lenient([String: String].self, .appHomes) ?? fallback.appHomes
         bootTime = container.lenient(Double.self, .bootTime) ?? 0
     }
 
@@ -363,9 +395,11 @@ struct PersistedState: Codable {
         try container.encode(deckScale, forKey: .deckScale)
         try container.encode(switcherHoldDelay, forKey: .switcherHoldDelay)
         try container.encode(cycleOrder, forKey: .cycleOrder)
+        try container.encode(switcherStyle, forKey: .switcherStyle)
         try container.encode(appCycleStaysInGroup, forKey: .appCycleStaysInGroup)
         try container.encode(shortcutSeedVersion, forKey: .shortcutSeedVersion)
         try container.encode(showRunningApps, forKey: .showRunningApps)
+        try container.encode(appHomes, forKey: .appHomes)
         try container.encode(bootTime, forKey: .bootTime)
     }
 
@@ -374,8 +408,8 @@ struct PersistedState: Codable {
         case currentSpaceOnly, showTitles, previewMode, hoverTimings
         case autoAddNewWindows, clampZoomedWindows, hideInFullscreen
         case shortcuts, switcherHoldDelay, shortcutSeedVersion, deckScale
-        case cycleOrder, appCycleStaysInGroup
-        case bootTime, showRunningApps
+        case cycleOrder, appCycleStaysInGroup, switcherStyle
+        case bootTime, showRunningApps, appHomes
         /// Retired in favour of `groups`; still read so existing files migrate.
         case userGroupNames
         /// The retired built-in All group. Read once, folded into Main, never

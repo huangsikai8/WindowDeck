@@ -25,7 +25,7 @@ struct PinnedTile: View {
     var isPinnedIn: ((UUID) -> Bool)?
     /// Capsules offered in the pin submenu. Real capsules only — see the note on
     /// `EntryTile.pinTargets` about the "All" entry this used to lead with.
-    var pinTargets: [DeckGroup] = []
+    var pinTargets: [GroupChoice] = []
     let onUnpin: () -> Void
 
     @State private var isHovering = false

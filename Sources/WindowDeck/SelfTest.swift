@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 /// Exercises the logic that has no other way of being checked.
@@ -81,6 +82,22 @@ enum SelfTest {
         launcherIsUniqueAndStaysPut()
         launcherRegressions()
         launcherWithNoSlotBehindIt()
+        launcherKeepsItsWindowsPlace()
+        orderDiffNamesWhatMoved()
+        launcherNeverStandsBesideALiveWindow()
+        pinnedAppKeepsItsWindowsPlace()
+        appReturnsToItsCapsuleAfterAReboot()
+        anAppSpreadAcrossCapsulesHasNoHome()
+        anOrphanedAppHomeIsPurged()
+        aCapsuleLosesItsClaimWhenTheWindowLeaves()
+        dragLandsOnAnUnrankedNeighbour()
+        anAppsIconNeverMovesAcrossACloseCycle()
+        stackRemembersItsArrangement()
+        cyclingAgreesWithTheHoverList()
+        cycleOrderCanBeOverriddenPerCall()
+        windowCycleActionStorageKeysAreDistinct()
+        bothAppCyclersBindSimultaneously()
+        launcherArrivesWithoutAGap()
         activeCapsuleTracking()
         activationRaiseIsNotIntent()
         iconInkStaysInsideItsTile()
@@ -90,6 +107,8 @@ enum SelfTest {
         menuIconCaching()
         capturing()
         aDeadSlotNeverClaimsANewWindow()
+        aMultiWindowTileDragsBetweenCapsules()
+        aStillPointerDoesNotHover()
         reorderingInsideAFoldedGroup()
         allGroupsRowOrdering()
         pruning()
@@ -98,20 +117,30 @@ enum SelfTest {
         cyclingByStripOrder()
         cyclingStartIndex()
         cyclingAppScope()
+        sweepOrderIsTotal()
         cyclingAcrossTwoGroups()
         cyclingScopedToCapsule()
         cyclingPersistence()
+        switcherStylePersistence()
         appStacks()
         appStackOpensItsOwnWindows()
         appStackOrdering()
         appStackOrderSurvivesRelaunch()
         orderSurvivesAStaggeredRestore()
         arrangementDoesNotDriftAcrossRelaunches()
+        savedOrderKeepsDistinctSameTitledWindows()
         loneStackedWindowKeepsTheStacksSlot()
         appStackInteractions()
         appStackPersistence()
         appStackHover()
+        appStackTitleOnly()
+        chipPeeksWithoutAThumbnail()
+        peekSitsExactlyOnItsWindow()
         switchEntries()
+        menuModelIsSharedAcrossACapsule()
+        restorePassIsQuietWhenNothingChanged()
+        staleDescriptionsArePrunedWithoutClusters()
+        windowCountMatchesTheDrawnRow()
         deckSizing()
         deckSizePersistence()
         tracing()
@@ -530,17 +559,17 @@ enum SelfTest {
         // Everything is listed, including where you are standing — the menu is in
         // strip order, and a gap makes that order harder to read. What you cannot
         // do is group a window with itself, so those entries are marked.
-        let fromInside = store.groupWithTargets(for: 60, in: group)
+        let fromInside = store.groupWithTargets(in: group)
         check("a window's own cluster is shown", fromInside.contains { $0.isCluster })
         check("but it is not selectable",
-              fromInside.first { $0.isCluster }?.isSelf == true)
+              fromInside.first { $0.isCluster }?.isSelf(60) == true)
 
-        let targets = store.groupWithTargets(for: 63, in: group)
+        let targets = store.groupWithTargets(in: group)
         check("the window itself is listed", targets.contains { $0.windowID == 63 })
         check("the window itself is not selectable",
-              targets.first { $0.windowID == 63 }?.isSelf == true)
+              targets.first { $0.windowID == 63 }?.isSelf(63) == true)
         check("every other entry is selectable",
-              targets.filter { $0.windowID != 63 && !$0.isCluster }.allSatisfy { !$0.isSelf })
+              targets.filter { $0.windowID != 63 && !$0.isCluster }.allSatisfy { !$0.isSelf(63) })
         check("the cluster is offered", targets.contains { $0.isCluster })
         check("windows already in a cluster are not offered separately",
               !targets.contains { !$0.isCluster && $0.windowID == 61 })
@@ -1275,6 +1304,826 @@ enum SelfTest {
               !grow.order(in: mainID).contains("w930"), "\(grow.order(in: mainID))")
     }
 
+
+    /// ⌘` and the hover list must list a stacked application's windows in the
+    /// same order.
+    ///
+    /// They did not. `stackApp` takes the members' own keys, so `applyManualOrder`
+    /// — which is what `.stripOrder` cycling reuses — had nothing to rank them by
+    /// and left them in the sweep's order, while the hover list read the order the
+    /// stack recorded. Reported as "order in ⌘` is different from the order in the
+    /// titles on hover for the 7 VS Code windows".
+    ///
+    /// Asserted as *agreement* rather than against a literal list, because the
+    /// bug is the two disagreeing — pinning both to a constant would let them
+    /// drift together to something wrong and still pass.
+    private static func cyclingAgreesWithTheHoverList() {
+        let store = freshStore()
+        guard let group = store.groups.first(where: { !$0.isMain })?.id else { return }
+        store.cycleOrder = .stripOrder
+
+        // `windows` ascending, the arrangement descending, so the sweep's order
+        // and the user's differ and a fallback to either is visible.
+        let windows = [("A", 941), ("B", 942), ("C", 943), ("D", 944)].map {
+            WindowInfo.testInstance(id: CGWindowID($0.1), bundleID: "com.editor",
+                                    title: $0.0, pid: 11)
+        }
+        store.windows = windows
+        store.noteWindowRefs(windows)
+        for window in windows { store.add(window.id, to: group) }
+        store.setOrder(["w944", "w943", "w942", "w941"], in: group)
+        store.stackApp(bundleID: "com.editor", in: group)
+
+        let listed = store.stackWindowsInArrangement(windows, in: group).map(\.id)
+        check("the hover list shows the arrangement",
+              listed == [944, 943, 942, 941], "\(listed)")
+
+        store.focusedWindowID = 944
+        store.settleFocusForTesting()
+        let cycled = store.cycleCandidates(appOnly: true).map(\.id)
+        check("⌘` lists them in the same order as the hover list",
+              cycled == listed, "cycle \(cycled) vs list \(listed)")
+    }
+
+    /// Stacking must not discard how its windows were arranged.
+    ///
+    /// `stackApp` deletes the members' own `w<id>` keys when it takes their slot,
+    /// and `unstackApp` used to expand the slot back into `stackKeys`' order —
+    /// which is the *sweep's* order, by application name then title then id, not
+    /// the user's. So arranging four windows and stacking them threw the
+    /// arrangement away, and unstacking handed back something else. Reported as
+    /// "if I reorder them, stack them, then hover, the order should be reflected
+    /// — but it doesn't work", and for unstacking too.
+    ///
+    /// The record is kept outside `order`, in `stackedOrder`. Putting the member
+    /// keys back into the arrangement instead was tried first and collides with
+    /// dragging: `draggedKey` maps a stacked window to `s<bundle>`, so `moveItem`
+    /// moves the slot and strands the member keys. Eight existing cases caught
+    /// it, which is the argument for having them.
+    private static func stackRemembersItsArrangement() {
+        let store = freshStore()
+        guard let group = store.groups.first(where: { !$0.isMain })?.id else { return }
+
+        // `windows` ascending, the arrangement descending. They must differ, or
+        // `stackKeys` — which reads `windows` — happens to agree with the
+        // arrangement and the case passes with the fix reverted. It did.
+        let windows = [("A", 901), ("B", 902), ("C", 903), ("D", 904)].map {
+            WindowInfo.testInstance(id: CGWindowID($0.1), bundleID: "com.browser",
+                                    title: $0.0, pid: 7)
+        }
+        store.windows = windows
+        store.noteWindowRefs(windows)
+        for window in windows { store.add(window.id, to: group) }
+        let arranged = ["w904", "w903", "w902", "w901"]
+        store.setOrder(arranged, in: group)
+
+        store.stackApp(bundleID: "com.browser", in: group)
+        check("the arrangement is recorded when the app is stacked",
+              store.groups.first { $0.id == group }?.stackedOrder["com.browser"] == arranged,
+              "\(store.groups.first { $0.id == group }?.stackedOrder["com.browser"] ?? [])")
+
+        // What the hover list draws.
+        let listed = store.stackWindowsInArrangement(windows, in: group).map(\.id)
+        check("the list shows them in that order, not the sweep's",
+              listed == [904, 903, 902, 901], "\(listed)")
+
+        // And it survives the round trip to disk, which is where a new field
+        // most often quietly does nothing.
+        store.saveNow()
+        let relaunched = AppStore()
+        check("the record reaches disk and comes back",
+              relaunched.groups.first { $0.id == group }?.stackedOrder["com.browser"] == arranged,
+              "\(relaunched.groups.first { $0.id == group }?.stackedOrder["com.browser"] ?? [])")
+
+        store.unstackApp(bundleID: "com.browser", in: group)
+        check("unstacking gives back the order it was given, not the sweep's",
+              store.order(in: group) == arranged, "\(store.order(in: group))")
+        check("and the record is spent once the stack is gone",
+              store.groups.first { $0.id == group }?.stackedOrder["com.browser"] == nil)
+    }
+
+    /// **An application's icon holds one position through open → close → open**,
+    /// whatever kind of item is standing in for it.
+    ///
+    /// An application is drawn as a window, a stack, a launcher or a pin, and
+    /// which one changes as windows come and go. Resolving each kind's position
+    /// separately means the icon moves every time the kind changes, and that is
+    /// the whole family of "it jumps when I press the red button" reports. They
+    /// were fixed one shape at a time, and each fix let the next shape through:
+    ///
+    /// * a launcher in Main fell back to `p<bundleID>`, a key no arrangement held;
+    /// * a pin hidden behind a live window never got a key at all;
+    /// * `unpin` leaves its key behind, so an *unpinned* application's launcher
+    ///   ranked at that stale key while its live window, having none, was swept
+    ///   to the end — measured on ChatGPT, `pcom.openai.codex` at index 58 of
+    ///   Main's 70 keys.
+    ///
+    /// So this asserts the rule rather than the shapes: the index is taken at
+    /// each phase and every phase must agree.
+    private static func anAppsIconNeverMovesAcrossACloseCycle() {
+        guard let finder = NSWorkspace.shared.runningApplications
+            .first(where: { $0.bundleIdentifier == "com.apple.finder" }) else {
+            return check("Finder is running to stand in for a real app", false)
+        }
+        let pid = finder.processIdentifier
+
+        // Each fixture names how the capsule's arrangement talks about the app.
+        // A capsule that says *nothing* about an application is deliberately not
+        // in this list, and the omission is a known gap rather than an oversight.
+        // With no key to share, an unranked launcher and an unranked window still
+        // land in different regions of the row, because `items(in:)` emits
+        // launchers ahead of windows: measured at index 5 against index 23 in a
+        // Main full of launchers. Fixing that means giving an application a slot
+        // it never had, which is a new decision, not this rule.
+        for (label, seed) in [("its window's own key", "w960"),
+                              ("a stale pin key left behind by unpin", "pcom.apple.finder")] {
+            let store = freshStore()
+            // Main, because that is where every report came from and where the
+            // shapes actually differ: a named capsule resolves a launcher from
+            // its dead member ids, while Main has none — its membership is the
+            // complement — so a launcher there falls back to `p<bundleID>`, and
+            // that is the key `unpin` leaves lying around.
+            let work = store.main.id
+            store.showRunningApps = true
+
+            let subject = WindowInfo.testInstance(id: 960, bundleID: "com.apple.finder",
+                                                  title: "Subject", pid: pid)
+            let others = (1...3).map {
+                WindowInfo.testInstance(id: CGWindowID(970 + $0), bundleID: "com.other",
+                                        title: "Other \($0)", pid: pid &+ 1)
+            }
+            store.windows = [others[0], subject, others[1], others[2]]
+            store.noteWindowRefs(store.windows)
+            for window in store.windows { store.add(window.id, to: work) }
+            // The subject sits in the middle: at either end, an icon swept to the
+            // end of the row and one correctly held are the same index.
+            store.setOrder(["w971", seed, "w972", "w973"], in: work)
+            store.sampleRunningApps(windowOwnerPIDs: [pid, pid &+ 1], force: true)
+            store.updateLaunchers()
+
+            func indexOfSubject() -> Int? {
+                items(store, in: work).firstIndex { $0.appKeys.contains("bcom.apple.finder") }
+            }
+            let open = indexOfSubject()
+            check("[\(label)] the app is drawn while its window is open",
+                  open != nil, "absent")
+
+            store.windows = others
+            store.noteWindowRefs(store.windows)
+            store.sampleRunningApps(windowOwnerPIDs: [pid &+ 1], force: true)
+            store.updateLaunchers()
+            let closed = indexOfSubject()
+            check("[\(label)] closing the window does not move the icon",
+                  closed == open, "was \(open.map(String.init) ?? "-"), now \(closed.map(String.init) ?? "-")")
+
+            store.windows = [others[0], subject, others[1], others[2]]
+            store.noteWindowRefs(store.windows)
+            store.sampleRunningApps(windowOwnerPIDs: [pid, pid &+ 1], force: true)
+            store.updateLaunchers()
+            let reopened = indexOfSubject()
+            check("[\(label)] reopening it does not move the icon either",
+                  reopened == open, "was \(open.map(String.init) ?? "-"), now \(reopened.map(String.init) ?? "-")")
+        }
+    }
+
+    /// A drag lands where it was dropped even when the tile it was dropped on has
+    /// no key in the arrangement.
+    ///
+    /// `moveItem` looks the target up with `firstIndex(of:)` and appends to the
+    /// end of the row when it finds nothing, so dropping onto an unranked tile
+    /// silently did nothing you could predict. That is the ordinary case in a
+    /// capsule whose arrangement is full of keys from earlier boots: measured in
+    /// Main, whose seven TextEdit keys all named windows from previous boots
+    /// (112, 132, 4843, 9865, 23388…) while every live TextEdit window was
+    /// unranked. Reported as TextEdit in Main not being draggable at all.
+    ///
+    /// Only the *target* is given a place. Ranking the moved key here instead
+    /// would change `movingRight` from "unplaced, so drop before the target" into
+    /// a direction, which flips which side of the target it lands on — and the
+    /// existing `newWindowPlacement` case catches exactly that.
+    private static func dragLandsOnAnUnrankedNeighbour() {
+        let store = freshStore()
+        guard let group = store.groups.first(where: { !$0.isMain })?.id else { return }
+
+        let a = WindowInfo.testInstance(id: 900, bundleID: "com.a", title: "A", pid: 1)
+        let sibling = WindowInfo.testInstance(id: 901, bundleID: "com.a", title: "A2", pid: 1)
+        let b = WindowInfo.testInstance(id: 902, bundleID: "com.b", title: "B", pid: 2)
+        let c = WindowInfo.testInstance(id: 903, bundleID: "com.c", title: "C", pid: 3)
+        store.windows = [a, sibling, b, c]
+        store.noteWindowRefs(store.windows)
+        for id in [900, 901, 902, 903] { store.add(CGWindowID(id), to: group) }
+        // The arrangement keeps one key and forgets the rest, which is the state
+        // a capsule is in after a reboot: its keys name windows that are gone.
+        store.setOrder(["w903"], in: group)
+
+        check("only one live window is ranked",
+              items(store, in: group).map(\.orderKey) == ["w903", "w900", "w901", "w902"],
+              "\(items(store, in: group).map(\.orderKey))")
+
+        // Dropped onto a tile that has no key of its own.
+        store.moveItem("w903", before: "w902", in: group)
+        let after = items(store, in: group).map(\.orderKey)
+        check("the drop target is where the dragged tile came to rest",
+              after.firstIndex(of: "w903").map { $0 + 1 } == after.firstIndex(of: "w902"),
+              "\(after)")
+    }
+
+    /// An application returns to its capsule after a reboot even when no saved
+    /// title can match.
+    ///
+    /// Membership restores by app + exact title, which is sound for a document
+    /// and a coin flip for everything else. Outlook names its main window after
+    /// the selected mail folder, so the entry saved in Rooming was
+    /// `Untitled • manc3642@ox.ac.uk` — an unsent draft — while the two windows
+    /// it actually came back with after a restart were named after folders.
+    /// Nothing could bind and the capsule silently lost the application.
+    ///
+    /// A bundle id means the same thing after a reboot as before one, which is
+    /// what makes this recoverable when a title cannot be.
+    private static func appReturnsToItsCapsuleAfterAReboot() {
+        let store = freshStore()
+        guard let work = store.groups.first(where: { !$0.isMain })?.id else { return }
+
+        let before = WindowInfo.testInstance(id: 1389, bundleID: "com.microsoft.Outlook",
+                                             title: "Sent • me@example.com")
+        store.windows = [before]
+        store.noteWindowRefs(store.windows)
+        store.add(1389, to: work)
+        check("the window is filed before the reboot",
+              store.groups.first { $0.id == work }?.memberIDs.contains(1389) == true)
+        store.saveNow()
+
+        // The reboot: a new window id, and a *different* title, because the
+        // application came back showing a different folder.
+        let after = WindowInfo.testInstance(id: 252, bundleID: "com.microsoft.Outlook",
+                                            title: "Inbox • me@example.com")
+        let relaunched = AppStore()
+        relaunched.windows = [after]
+        relaunched.noteWindowRefs(relaunched.windows)
+        _ = relaunched.restorePass(against: [after])
+        check("the application returns to its capsule anyway",
+              relaunched.groups.first { $0.id == work }?.memberIDs.contains(252) == true,
+              "\(relaunched.groups.first { $0.id == work }?.memberIDs.sorted() ?? [])")
+
+        // Applied once, then spent. Main's membership is the complement of every
+        // other capsule's, so "no capsule claims this" and "the user put this in
+        // Main" are the same reading — a rule that kept firing would drag the
+        // window back out on the next pass.
+        let mainID = relaunched.main.id
+        relaunched.add(252, to: mainID)
+        _ = relaunched.restorePass(against: [after])
+        check("a window moved to Main afterwards is left alone",
+              relaunched.groups.first { $0.id == work }?.memberIDs.contains(252) == false,
+              "\(relaunched.groups.first { $0.id == work }?.memberIDs.sorted() ?? [])")
+    }
+
+    /// An application with windows in several capsules has no home capsule, and
+    /// must not acquire one halfway through a restore.
+    ///
+    /// The reported bug: Main's stack of five Chrome windows lost its icon
+    /// entirely. Measured from the live log — five Chrome windows filed out of
+    /// Main into another capsule 1.2s after launch:
+    ///
+    /// ```
+    /// 11:43:17.979 member  file window 707 into Claude Switcher (now 2 members)
+    /// 11:43:17.980 member  window 707 (com.google.Chrome) sent to its app's home capsule
+    /// ```
+    ///
+    /// With no Chrome window left in Main, `foldAppStacks` had nothing to fold
+    /// and the tile was simply not drawn. The state file showed Chrome filed in
+    /// *three* capsules, which is precisely the case `noteAppHomes` refuses to
+    /// record a home for — but it asked only the live `memberIDs`, and at the
+    /// moment it was asked the other capsules had not bound theirs yet. One
+    /// capsule's windows come back with the titles they were saved under, the
+    /// rest do not, and for that pass the application looks as though it lives
+    /// in one place.
+    private static func anAppSpreadAcrossCapsulesHasNoHome() {
+        let store = freshStore()
+        guard store.groups.count >= 3 else { return check("three capsules exist", false) }
+        let mainID = store.main.id
+        let work = store.groups[1].id
+        let study = store.groups[2].id
+
+        let inWork = WindowInfo.testInstance(id: 800, bundleID: "com.browser",
+                                             title: "Work page", pid: 42)
+        let inStudy = WindowInfo.testInstance(id: 801, bundleID: "com.browser",
+                                              title: "Study page", pid: 42)
+        let inMain = (1...5).map {
+            WindowInfo.testInstance(id: CGWindowID(700 + $0), bundleID: "com.browser",
+                                    title: "Main \($0)", pid: 42)
+        }
+        store.windows = [inWork, inStudy] + inMain
+        store.noteWindowRefs(store.windows)
+        store.add(800, to: work)
+        store.add(801, to: study)
+        store.stackApp(bundleID: "com.browser", in: mainID)
+        check("precondition: Main draws the browser's five windows as one stack",
+              items(store, in: mainID).first(where: \.isStack)?.windows.count == 5,
+              "\(items(store, in: mainID).first(where: \.isStack)?.windows.count ?? -1)")
+        store.saveNow()
+
+        // The relaunch. Work's window comes back under the title it was saved
+        // with, so it binds on the first pass; Study's comes back showing
+        // something else, so it never does — which is what makes the browser
+        // look as though it lives in Work alone.
+        let relaunched = AppStore()
+        let workAgain = WindowInfo.testInstance(id: 900, bundleID: "com.browser",
+                                                title: "Work page", pid: 43)
+        let studyAgain = WindowInfo.testInstance(id: 901, bundleID: "com.browser",
+                                                 title: "Some other page", pid: 43)
+        let mainAgain = (1...5).map {
+            WindowInfo.testInstance(id: CGWindowID(910 + $0), bundleID: "com.browser",
+                                    title: "Main \($0)", pid: 43)
+        }
+        check("precondition: the stack rule survived the relaunch",
+              relaunched.isStacked("com.browser", in: relaunched.main.id))
+
+        relaunched.windows = [workAgain, studyAgain] + mainAgain
+        // Three refreshes, in the order `AppDelegate` runs them: the home is
+        // recorded from `noteWindowRefs` and read by `restorePass`, so a single
+        // pass cannot show the fault.
+        for _ in 0..<3 {
+            relaunched.noteWindowRefs(relaunched.windows)
+            _ = relaunched.restorePass(against: relaunched.windows)
+        }
+
+        check("the capsule whose title matched gets its own window back",
+              relaunched.groups.first { $0.id == work }?.memberIDs.contains(900) == true,
+              "\(relaunched.groups.first { $0.id == work }?.memberIDs.sorted() ?? [])")
+        let dragged = Set(mainAgain.map(\.id))
+        check("but Main's windows of that application are left where they are",
+              relaunched.groups.contains { !$0.isMain && !$0.memberIDs.isDisjoint(with: dragged) } == false,
+              "\(relaunched.groups.filter { !$0.isMain }.map { "\($0.name): \($0.memberIDs.sorted())" })")
+        relaunched.saveNow()
+
+        // And a second relaunch, where *nothing* binds — every window comes back
+        // showing something else. This is the live case: the home recorded from
+        // the pass above is on disk, no capsule has claimed a window of the
+        // application yet, and the five windows the user stacked in Main are
+        // sitting there unfiled with nothing to say they were put there.
+        let again = AppStore()
+        let strays = (1...5).map {
+            WindowInfo.testInstance(id: CGWindowID(920 + $0), bundleID: "com.browser",
+                                    title: "Renamed \($0)", pid: 44)
+        }
+        again.windows = strays
+        for _ in 0..<3 {
+            again.noteWindowRefs(again.windows)
+            _ = again.restorePass(against: again.windows)
+        }
+        check("after a second relaunch Main's windows are still Main's",
+              again.groups.contains { !$0.isMain && !$0.memberIDs.isEmpty } == false,
+              "\(again.groups.filter { !$0.isMain }.map { "\($0.name): \($0.memberIDs.sorted())" })")
+        check("so Main still draws the stack",
+              items(again, in: again.main.id).first(where: \.isStack)?.windows.count == 5,
+              "\(items(again, in: again.main.id).first(where: \.isStack)?.windows.count ?? -1)")
+    }
+
+    /// A recorded home must not outlive every trace of the app it names.
+    ///
+    /// `noteAppHomes` only revisits a bundle ID it finds in some capsule's
+    /// members or saved references this pass — so once an app has neither,
+    /// anywhere, it never appears in that scan again, and its old row just
+    /// sits there. The next unclaimed window of that app — a sleep/wake gap
+    /// is enough to make an existing window look like one — was then sent
+    /// straight back to a capsule it had genuinely left.
+    ///
+    /// Measured on WhatsApp: state.json named a capsule as its home with zero
+    /// live members and zero saved references anywhere for that bundle.
+    ///
+    /// The fallback itself only ever fires for an app with no window filed
+    /// anywhere (`appReturnsToItsCapsuleAfterAReboot` covers that it works),
+    /// so the way to reach an orphaned entry without needing a real reboot
+    /// is the other path that clears an app out of a capsule: dragging its
+    /// one window straight to Main. `add(_:to:)` calls `noteAppHomes()` as
+    /// part of that same move, which is exactly where the entry must be
+    /// purged rather than surviving on the strength of a home it just left.
+    private static func anOrphanedAppHomeIsPurged() {
+        let store = freshStore()
+        let work = store.groups[1].id
+        let mainID = store.main.id
+        let bundleID = "com.chat.app"
+
+        let window = WindowInfo.testInstance(id: 500, bundleID: bundleID,
+                                             title: "Chat", pid: 90)
+        store.windows = [window]
+        store.noteWindowRefs(store.windows)
+        store.add(500, to: work)          // records Work as the app's home
+        store.add(500, to: mainID)        // and now leaves it — home should go too
+
+        let returning = WindowInfo.testInstance(id: 501, bundleID: bundleID,
+                                                title: "Chat", pid: 91)
+        _ = store.restorePass(against: [returning])
+        check("an app moved out of its recorded home does not pull the next window back into it",
+              store.group(of: 501).id == mainID,
+              "\(store.group(of: 501).name)")
+    }
+
+    /// **A capsule's written-down claim is torn up when the window leaves it.**
+    ///
+    /// `add` cleared the live membership and the order key and stopped there, so
+    /// the capsule kept its `savedMembers` reference — the only description of
+    /// membership that survives a relaunch. Three consequences follow from one
+    /// leftover, and together they form a loop that cannot break on its own: the
+    /// capsule takes the window back at the next launch; `noteAppHomes` counts
+    /// that reference as a vote for the capsule, which **Main cannot answer**
+    /// because its membership is the complement and is written nowhere; and the
+    /// home rule then files the next unclaimed window of the application there,
+    /// which makes the claim live again and renews the reference.
+    ///
+    /// Measured on WhatsApp. Actelligent held references for `‎WhatsApp` and for
+    /// `‎Zhao Cheng - WhatsApp voice call` while Main's arrangement held the
+    /// window's slot; the window was drawn in Main on launch and taken out of it
+    /// nine milliseconds later — `window 12846 (net.whatsapp.WhatsApp) sent to
+    /// its app's home capsule`. The call window is why it was permanent: that
+    /// title will never exist again, so no restore could ever match the reference
+    /// off, and it voted for Actelligent forever.
+    ///
+    /// The alternative — judging a home from live members alone — was tried and
+    /// is not available: an application returning after a reboot under a title
+    /// nothing can match has no live member anywhere either, and
+    /// `appReturnsToItsCapsuleAfterAReboot` fails on it. The two are the same
+    /// data; only the moment the window moves can tell them apart.
+    private static func aCapsuleLosesItsClaimWhenTheWindowLeaves() {
+        let store = freshStore()
+        let work = store.groups[1].id
+        let mainID = store.main.id
+        let bundleID = "net.chat.app"
+
+        let window = WindowInfo.testInstance(id: 12846, bundleID: bundleID,
+                                             title: "Chat", pid: 90)
+        store.windows = [window]
+        store.noteWindowRefs(store.windows)
+        store.add(12846, to: work)
+        store.saveNow()
+
+        // What a relaunch looks like: the reference is on disk, the window comes
+        // back, and the capsule binds it. Asserted rather than assumed — a case
+        // whose capsule never held a reference cannot test one being torn up.
+        let live = AppStore()
+        live.windows = [window]
+        live.noteWindowRefs(live.windows)
+        check("the capsule wrote a claim to disk",
+              live.groups.first { $0.id == work }?.savedMembers.contains { $0.bundleID == bundleID } == true,
+              "\(live.groups.first { $0.id == work }?.savedMembers ?? [])")
+
+        // And the leftover that makes it permanent: a window whose title can
+        // never occur again, so no restore can ever match it off.
+        if let index = live.groups.firstIndex(where: { $0.id == work }) {
+            live.groups[index].savedMembers.append(
+                MemberRef(bundleID: bundleID, title: "Mom - voice call", windowID: 777))
+        }
+
+        // The user drags it to Main.
+        live.add(12846, to: mainID)
+        check("the capsule's claim on that window is gone",
+              live.groups.first { $0.id == work }?.savedMembers.contains { $0.windowID == 12846 } == false,
+              "\(live.groups.first { $0.id == work }?.savedMembers ?? [])")
+        check("but a claim on a different window of the same app is untouched",
+              live.groups.first { $0.id == work }?.savedMembers.contains { $0.windowID == 777 } == true)
+
+        // The whole point: it stays in Main across the relaunch rather than being
+        // pulled back by a claim nothing tore up.
+        live.saveNow()
+        let relaunched = AppStore()
+        relaunched.windows = [window]
+        relaunched.noteWindowRefs(relaunched.windows)
+        _ = relaunched.restorePass(against: [window])
+        check("so it is still drawn in Main after a relaunch",
+              relaunched.group(of: 12846).id == relaunched.main.id,
+              "\(relaunched.group(of: 12846).name)")
+
+        // Unfiling from the tile menu is the same move seen from the other side.
+        let other = freshStore()
+        let capsule = other.groups[1].id
+        let second = WindowInfo.testInstance(id: 600, bundleID: "net.other", title: "Doc", pid: 91)
+        other.windows = [second]
+        other.noteWindowRefs(other.windows)
+        other.add(600, to: capsule)
+        other.saveNow()
+        let unfiled = AppStore()
+        unfiled.windows = [second]
+        unfiled.noteWindowRefs(unfiled.windows)
+        unfiled.remove(600, from: capsule)
+        check("removing a window from a capsule tears up its claim too",
+              unfiled.groups.first { $0.id == capsule }?.savedMembers.contains { $0.windowID == 600 } == false,
+              "\(unfiled.groups.first { $0.id == capsule }?.savedMembers ?? [])")
+    }
+
+    /// A pinned application's icon holds its window's place across a close.
+    ///
+    /// Two rules meet badly. `pins(alongside:)` hides a pin while a window of its
+    /// app is drawn in the capsule, and `runningLaunchers` suppresses the launcher
+    /// for any app the capsule pins — so when the window closes, the launcher that
+    /// would have held its slot is not drawn either. What comes back is the pin,
+    /// and `applyManualOrder` has nowhere to put an unranked item but the end of
+    /// the row.
+    ///
+    /// Measured on Spotify, pinned in Main with its window ranked at index 70 of
+    /// 80: the red button sent the icon to the end of the capsule and reopening
+    /// brought it back. Confirmed from the other side too — unpinning it stopped
+    /// the jump, because the launcher was then free to take the slot.
+    private static func pinnedAppKeepsItsWindowsPlace() {
+        guard let finder = NSWorkspace.shared.runningApplications
+            .first(where: { $0.bundleIdentifier == "com.apple.finder" }) else {
+            return check("Finder is running to stand in for a pinned app", false)
+        }
+        let pid = finder.processIdentifier
+        let store = freshStore()
+        guard let work = store.groups.first(where: { !$0.isMain })?.id else { return }
+        // Off, or the capsule also draws a launcher for every windowless
+        // application on the machine and the drawn index stops being a statement
+        // about the pin.
+        store.showRunningApps = false
+        // The arrangement is built *before* the app is pinned, which is the
+        // sequence that makes this reachable and the one the real capsule went
+        // through. Seeding — by `add` or by `moveItem` — deliberately puts hidden
+        // pins into an *empty* arrangement, so pinning first gives the pin a key
+        // of its own and nothing can go wrong. Pin an app whose capsule already
+        // has an arrangement and the pin never gets a key at all.
+        let finderWindow = WindowInfo.testInstance(id: 960, bundleID: "com.apple.finder",
+                                                   title: "Pinned app window", pid: pid)
+        let others = (1...3).map {
+            WindowInfo.testInstance(id: CGWindowID(970 + $0), bundleID: "com.other",
+                                    title: "Other \($0)", pid: pid &+ 1)
+        }
+        store.windows = [others[0], finderWindow, others[1], others[2]]
+        store.noteWindowRefs(store.windows)
+        for window in store.windows { store.add(window.id, to: work) }
+
+        // The pinned app's window has to sit in the *middle*: with it first, an
+        // icon swept to the end of the row and an icon correctly held in place
+        // are the same index, which is how an earlier version of this case passed
+        // with the fix reverted.
+        store.moveItem("w960", before: "w972", in: work)
+        store.pinApp(bundleID: "com.apple.finder", in: work)
+        check("Finder is pinned in the capsule",
+              store.groups.first { $0.id == work }!.pinnedApps
+                  .contains { $0.bundleID == "com.apple.finder" })
+
+        store.sampleRunningApps(windowOwnerPIDs: [pid, pid &+ 1], force: true)
+        store.updateLaunchers()
+
+        check("the arrangement puts the pinned app's window second",
+              store.order(in: work) == ["w971", "w960", "w972", "w973"],
+              "\(store.order(in: work))")
+        check("the pin has no key of its own, which is what makes this reachable",
+              !store.order(in: work).contains("pcom.apple.finder"),
+              "\(store.order(in: work))")
+
+        let drawn = items(store, in: work)
+        let openIndex = drawn.firstIndex { $0.appKeys.contains("bcom.apple.finder") }
+        check("the pinned app's window is drawn in the middle of the row",
+              openIndex == 1, "\(openIndex.map(String.init) ?? "absent") of \(drawn.count)")
+
+        // The red button. The app keeps running, so its slot is kept.
+        store.windows = others
+        store.noteWindowRefs(store.windows)
+        store.sampleRunningApps(windowOwnerPIDs: [pid &+ 1], force: true)
+        store.updateLaunchers()
+
+        let after = items(store, in: work)
+        let closedIndex = after.firstIndex { $0.appKeys.contains("bcom.apple.finder") }
+        check("a pinned app's icon still stands where its window did",
+              closedIndex == openIndex,
+              "was \(openIndex.map(String.init) ?? "absent"), now "
+                + "\(closedIndex.map(String.init) ?? "absent") of \(after.count)")
+    }
+
+    /// A launcher must be minted on the tick its application loses its last
+    /// window, not up to 1.5s later when `runningApps` is next sampled.
+    ///
+    /// The window tile leaves on the sweep that sees the window go, so any delay
+    /// before the launcher replaces it is a hole in the row — every tile after it
+    /// shifts left and then shifts back. Measured on Spotify at **1.9 seconds**
+    /// in a 79-item Main. Nothing about that icon actually moved: it is the rest
+    /// of the row moving into the hole and out again.
+    ///
+    /// This case must not pass `force:`, which every other launcher case does and
+    /// which is exactly what hid the bug — forcing bypasses the rate limit under
+    /// test. The last check asserts the limit is still there, so the fix cannot
+    /// have been "sample every time". `launcherNeverStandsBesideALiveWindow` is
+    /// the other half: reacting sooner must not mint a launcher beside a window.
+    private static func launcherArrivesWithoutAGap() {
+        guard let finder = NSWorkspace.shared.runningApplications
+            .first(where: { $0.bundleIdentifier == "com.apple.finder" }) else {
+            check("Finder is running to stand in for a windowless app", false)
+            return
+        }
+        let pid = finder.processIdentifier
+        let store = freshStore()
+        func windowless(_ store: AppStore) -> Bool {
+            store.runningApps.windowless.contains { $0.pid == pid }
+        }
+
+        store.sampleRunningApps(windowOwnerPIDs: [pid])
+        check("an app with a window is not windowless", !windowless(store))
+
+        store.sampleRunningApps(windowOwnerPIDs: [])
+        check("losing the last window is seen without waiting for the resample",
+              windowless(store))
+
+        store.sampleRunningApps(windowOwnerPIDs: [pid])
+        check("gaining a window does not force a resample", windowless(store))
+    }
+
+    /// **A launcher and a live window of the same application are never on the
+    /// strip together** — the rule stated in CLAUDE.md, asserted against the one
+    /// reading that breaks it: a sweep that transiently reports the application
+    /// owning no windows while `windows` still holds one.
+    ///
+    /// That reading is not hypothetical. Spotify blows the Accessibility budget
+    /// constantly — dozens of `took NNNms on Accessibility` lines in a single
+    /// session — and the same log records 279 such moments across Excel, Ice,
+    /// Telegram and Word. Any change that makes launcher *creation* react faster
+    /// to "this process owns nothing" has to survive it, and the version of
+    /// the gap fix written first did not test this at all: it asserted the
+    /// resample happened sooner and said nothing about what the resample then
+    /// caused. It is the other half of `launcherArrivesWithoutAGap`, and any
+    /// change to launcher timing has to clear both.
+    ///
+    /// The window is filed in a *named* capsule while the launcher's birthplace
+    /// is Main, because that is the shape of the report — a duplicate across two
+    /// capsules is invisible to any check that only looks at one.
+    private static func launcherNeverStandsBesideALiveWindow() {
+        guard let finder = NSWorkspace.shared.runningApplications
+            .first(where: { $0.bundleIdentifier == "com.apple.finder" }) else {
+            check("Finder is running to stand in for a windowless app", false)
+            return
+        }
+        let pid = finder.processIdentifier
+        let store = freshStore()
+        guard let work = store.groups.first(where: { !$0.isMain })?.id else { return }
+
+        func launcherCapsules() -> [String] {
+            store.groups
+                .filter { items(store, in: $0.id).contains { $0.launcherBundleID == "com.apple.finder" } }
+                .map(\.name)
+        }
+
+        let live = WindowInfo.testInstance(id: 951, bundleID: "com.apple.finder",
+                                           title: "Live window", pid: pid)
+        store.windows = [live]
+        store.noteWindowRefs(store.windows)
+        store.add(951, to: work)
+        store.sampleRunningApps(windowOwnerPIDs: [pid], force: true)
+        store.updateLaunchers()
+
+        // Precondition, asserted rather than assumed: this project has shipped
+        // green launcher tests that were measuring nothing.
+        check("the window is filed and no launcher stands beside it",
+              launcherCapsules().isEmpty, "\(launcherCapsules())")
+
+        // The blip. `windows` is untouched — the window is still there and still
+        // drawn — only the ownership reading is momentarily empty.
+        store.sampleRunningApps(windowOwnerPIDs: [])
+        store.updateLaunchers()
+        check("a transient zero-window reading mints no launcher beside a live window",
+              launcherCapsules().isEmpty, "\(launcherCapsules())")
+
+        // And it must still be true once the reading settles back, so a launcher
+        // minted during the blip cannot simply linger.
+        store.sampleRunningApps(windowOwnerPIDs: [pid], force: true)
+        store.updateLaunchers()
+        check("no launcher survives the reading settling back",
+              launcherCapsules().isEmpty, "\(launcherCapsules())")
+    }
+
+    /// A launcher holds the exact position its window had, Main included.
+    ///
+    /// Rule 1 says a launcher is born "holding that window's exact position in
+    /// the row", and the slot it stands in for is read from the capsule's dead
+    /// member ids — which Main does not have, because its membership is the
+    /// complement of everyone else's. So a launcher in Main fell back to
+    /// `p<bundleID>`, a key no arrangement holds, was unranked, and
+    /// `applyManualOrder` swept it to the end of the capsule. Reported on
+    /// Spotify: closing its window made the icon jump across Main, and opening
+    /// one jumped it back — because `placeInArrangement` hands the arriving
+    /// window the dead key the launcher itself could not use.
+    ///
+    /// Asserted with the closing window placed *first*, so a launcher that falls
+    /// back to the end of the row is unmistakable, and in a named capsule
+    /// alongside so the two paths cannot drift.
+    /// The arrangement log has to name the key that actually moved.
+    ///
+    /// A diff is the sort of thing that passes review while reporting nothing
+    /// useful: measured against absolute indices, one removal at the front of
+    /// Main's 91-key row reads as ninety windows moving, and the line that says
+    /// which window jumped is buried in it. That is the failure this asserts,
+    /// not merely that a diff is produced.
+    private static func orderDiffNamesWhatMoved() {
+        let base = ["w1", "w2", "w3", "w4", "w5"]
+
+        check("an unchanged arrangement logs nothing",
+              AppStore.orderDiff(from: base, to: base) == nil)
+
+        // A removal at the front shifts every key behind it. Only the removal is
+        // the event; the shift is not.
+        let removed = AppStore.orderDiff(from: base, to: ["w2", "w3", "w4", "w5"]) ?? ""
+        check("a removal names only the key that went", removed == "-w1@0", removed)
+
+        let added = AppStore.orderDiff(from: base, to: base + ["w9"]) ?? ""
+        check("an arrival names only the key that arrived", added == "+w9@5", added)
+
+        // The case this exists for: one key jumps the row and everything else
+        // closes up behind it.
+        let jumped = AppStore.orderDiff(from: base, to: ["w2", "w3", "w4", "w5", "w1"]) ?? ""
+        check("a key that jumps the row is named on its own",
+              jumped == "w1 0→4", jumped)
+
+        // And it must not be quiet when a key moves without the row changing
+        // length, which is exactly the sleep symptom being chased.
+        let swapped = AppStore.orderDiff(from: ["w1", "w2", "w3"], to: ["w1", "w3", "w2"])
+        check("a reorder with no arrivals or departures is still reported",
+              swapped != nil, swapped ?? "nil")
+
+        // The naming hook is what makes a line readable without the state file.
+        let named = AppStore.orderDiff(from: base, to: ["w2", "w3", "w4", "w5"],
+                                       naming: { $0 == "w1" ? "w1(net.whatsapp.WhatsApp)" : $0 }) ?? ""
+        check("a key is logged with the application it names",
+              named == "-w1(net.whatsapp.WhatsApp)@0", named)
+
+        // A long row must not produce a line nobody reads.
+        let wide = (0..<40).map { "w\($0)" }
+        let emptied = AppStore.orderDiff(from: wide, to: []) ?? ""
+        check("a very large change is truncated rather than dumped",
+              emptied.contains("and 28 more"), emptied)
+    }
+
+    private static func launcherKeepsItsWindowsPlace() {
+        guard let finder = NSWorkspace.shared.runningApplications
+            .first(where: { $0.bundleIdentifier == "com.apple.finder" }) else {
+            return check("Finder is running to stand in for a closed-window app", false)
+        }
+        let pid = finder.processIdentifier
+
+        func closeAndDraw(_ store: AppStore, in groupID: UUID,
+                          keeping survivor: WindowInfo) -> [String] {
+            store.windows = [survivor]
+            store.noteWindowRefs(store.windows)
+            store.sampleRunningApps(windowOwnerPIDs: [], force: true)
+            store.updateLaunchers()
+            return items(store, in: groupID).map(\.orderKey)
+        }
+
+        // Main. Finder leads the row and Zoom follows it.
+        let store = freshStore()
+        let mainID = store.main.id
+        let leader = WindowInfo.testInstance(id: 950, bundleID: "com.apple.finder",
+                                             title: "Downloads", pid: pid)
+        let follower = WindowInfo.testInstance(id: 951, bundleID: "com.zoom",
+                                               title: "Zoom", pid: 7)
+        store.windows = [leader, follower]
+        store.noteWindowRefs(store.windows)
+        store.setOrder(["w950", "w951"], in: mainID)
+        check("Main draws the two windows in the arrangement's order",
+              items(store, in: mainID).map(\.orderKey) == ["w950", "w951"],
+              "\(items(store, in: mainID).map(\.orderKey))")
+
+        // `sampleRunningApps(windowOwnerPIDs: [])` declares every real running
+        // application windowless, so Main draws a launcher for each of them and
+        // they all rank at `p<bundleID>`. Only the head of the row is the
+        // assertion — an unranked Finder launcher would key on `p` too and sit
+        // among them at the end.
+        let afterClose = closeAndDraw(store, in: mainID, keeping: follower)
+        check("a launcher in Main stands where its window stood",
+              Array(afterClose.prefix(2)) == ["w950", "w951"], "\(afterClose.prefix(3))")
+
+        // And reopening puts the window back in that same slot, so nothing moves
+        // across the close-and-open at all — which is the whole of the report.
+        let reopened = WindowInfo.testInstance(id: 952, bundleID: "com.apple.finder",
+                                               title: "Documents", pid: pid)
+        store.endLaunchGraceForTesting()
+        store.windows = [follower, reopened]
+        store.noteWindowRefs(store.windows)
+        store.focusedWindowID = 951
+        store.settleFocusForTesting()
+        store.captureNewWindows([952], focusHint: 951)
+        store.sampleRunningApps(windowOwnerPIDs: [pid], force: true)
+        store.updateLaunchers()
+        let afterOpen = items(store, in: mainID).map(\.orderKey)
+        check("and the reopened window takes that slot back",
+              Array(afterOpen.prefix(2)) == ["w952", "w951"], "\(afterOpen.prefix(3))")
+
+        // The named-capsule path, which reads `memberIDs` instead. Same rule,
+        // and asserting it here is what stops the two answers drifting.
+        let named = freshStore()
+        guard named.groups.count >= 2 else { return check("a capsule exists", false) }
+        let work = named.groups[1].id
+        let head = WindowInfo.testInstance(id: 960, bundleID: "com.apple.finder",
+                                           title: "Downloads", pid: pid)
+        let tail = WindowInfo.testInstance(id: 961, bundleID: "com.zoom",
+                                           title: "Zoom", pid: 7)
+        named.windows = [head, tail]
+        named.noteWindowRefs(named.windows)
+        named.add(960, to: work)
+        named.add(961, to: work)
+        named.setOrder(["w960", "w961"], in: work)
+        let namedAfter = closeAndDraw(named, in: work, keeping: tail)
+        check("a launcher in a named capsule stands where its window stood",
+              namedAfter == ["w960", "w961"], "\(namedAfter)")
+    }
+
     /// Where a launcher is born when nothing closed during this session.
     ///
     /// Two answers, and the capsule differs. An application WindowDeck never saw
@@ -1878,6 +2727,89 @@ enum SelfTest {
               "\(store.cycleCandidates(appOnly: false).map(\.id))")
     }
 
+    /// The app-only cycler's two orders are two independently bindable
+    /// shortcuts now, not one key plus the "Order" setting — so
+    /// `cycleCandidates`/`cycleStartIndex` must answer to an order passed
+    /// explicitly, on demand, regardless of what `cycleOrder` is set to. This
+    /// is what lets `SwitcherController` hardcode an order per action (see
+    /// `ShortcutAction`'s doc comment) instead of both cyclers reading the
+    /// same stored setting.
+    private static func cycleOrderCanBeOverriddenPerCall() {
+        guard let (store, _, _) = cyclingFixture() else { return }
+
+        // The stored setting says one thing; every call below asks for the
+        // opposite explicitly and must get it regardless.
+        store.cycleOrder = .recentlyUsed
+
+        let strip = store.cycleCandidates(appOnly: false, order: .stripOrder)
+        check("an explicit strip order wins over a recentlyUsed setting",
+              strip.map(\.id) == [10, 11, 12, 13], "\(strip.map(\.id))")
+        check("and the current window is not hoisted, per strip order's own rule",
+              strip.first?.id == 10, "\(strip.map(\.id))")
+
+        store.cycleOrder = .stripOrder
+        let recent = store.cycleCandidates(appOnly: false, order: .recentlyUsed)
+        check("an explicit recentlyUsed order wins over a stripOrder setting",
+              recent.map(\.id) == [11, 10, 12, 13], "\(recent.map(\.id))")
+        check("and the current window is hoisted, per recentlyUsed's own rule",
+              recent.first?.id == 11, "\(recent.map(\.id))")
+
+        // Omitting the argument must still fall back to the stored setting —
+        // that is what `cycleGroupWindows` (⌃`) continues to rely on.
+        check("omitting the argument still reads the stored setting",
+              store.cycleCandidates(appOnly: false).map(\.id) == strip.map(\.id))
+
+        check("cycleStartIndex answers the same way: explicit order over the setting",
+              store.cycleStartIndex(recent, reversed: false, order: .recentlyUsed) == 1,
+              "expected the recentlyUsed hoist rule despite cycleOrder == .stripOrder")
+    }
+
+    /// The four window-cycling actions must be distinguishable everywhere they
+    /// are keyed by identity: `Settings` renders them with
+    /// `ForEach(id: \.storageKey)` (the two-identities-on-one-view trap if two
+    /// ever collided), and `[String: Shortcut]` persistence is keyed by the
+    /// same string.
+    private static func windowCycleActionStorageKeysAreDistinct() {
+        let actions: [ShortcutAction] = [
+            .cycleGroupWindows, .cycleAppWindows, .cycleAppWindowsInOrder, .cycleEntries
+        ]
+        let keys = Set(actions.map(\.storageKey))
+        check("every window-cycling action has its own storage key",
+              keys.count == actions.count, "\(actions.map(\.storageKey))")
+        for action in actions {
+            check("'\(action.storageKey)' round-trips through from(storageKey:)",
+                  ShortcutAction.from(storageKey: action.storageKey) == action)
+        }
+        // Ships unbound, same as the app cycler it sits beside — no seed
+        // marker is needed because there is no default to resurrect.
+        check("the new action has no default binding",
+              AppStore.defaultShortcuts()[.cycleAppWindowsInOrder] == nil)
+    }
+
+    /// Two shortcuts for the app cycler must coexist — that is the entire
+    /// point of splitting one key plus a setting into two keys.
+    private static func bothAppCyclersBindSimultaneously() {
+        let store = freshStore()
+        let mru = Shortcut(keyCode: 50, carbonModifiers: UInt32(cmdKey))
+        let strip = Shortcut(keyCode: 50, carbonModifiers: UInt32(cmdKey | optionKey))
+        check("precondition: the two combinations differ", mru != strip)
+
+        store.setShortcut(mru, for: .cycleAppWindows)
+        store.setShortcut(strip, for: .cycleAppWindowsInOrder)
+        check("both bindings are present at once",
+              store.shortcuts[.cycleAppWindows] == mru
+              && store.shortcuts[.cycleAppWindowsInOrder] == strip,
+              "\(store.shortcuts)")
+
+        // The existing one-combination-one-action rule still applies across
+        // the pair: reusing a combination evicts whichever action held it.
+        store.setShortcut(mru, for: .cycleAppWindowsInOrder)
+        check("assigning one's combination to the other evicts the first",
+              store.shortcuts[.cycleAppWindows] == nil
+              && store.shortcuts[.cycleAppWindowsInOrder] == mru,
+              "\(store.shortcuts)")
+    }
+
     /// Where the first tap lands in a fixed order: the neighbour of where you
     /// stand, not a fixed index.
     private static func cyclingStartIndex() {
@@ -1907,6 +2839,79 @@ enum SelfTest {
         store.settleFocusForTesting()
         check("with no position in the list it starts at the near end",
               store.cycleStartIndex(candidates, reversed: false) == 0)
+    }
+
+    /// The strip's default order must be a **function of the window set**, not
+    /// of the z-order the Accessibility pass happened to report.
+    ///
+    /// Two windows of one application with the *same* title tie on app name and
+    /// title, and `sorted(by:)` is not documented as stable — so before the id
+    /// tiebreak the pair came out in `kAXWindowsAttribute` order, which is
+    /// front-to-back. Raising either one swapped them, and strip-order ⌘`
+    /// (which lands on the neighbour of where you stand) ping-ponged between
+    /// the two for ever with the rest of the capsule unreachable.
+    ///
+    /// Asserted by feeding one set in two different orders: the same input in a
+    /// different sequence is exactly what a raise produces.
+    private static func sweepOrderIsTotal() {
+        let twinA = WindowInfo.testInstance(id: 99, bundleID: "com.browser",
+                                            title: "CV Optimization Review", pid: 1)
+        let twinB = WindowInfo.testInstance(id: 3750, bundleID: "com.browser",
+                                            title: "CV Optimization Review", pid: 1)
+        let other = WindowInfo.testInstance(id: 3901, bundleID: "com.browser",
+                                            title: "My Messages", pid: 1)
+
+        check("same-titled windows really do tie on the first two keys",
+              twinA.appName == twinB.appName && twinA.displayTitle == twinB.displayTitle)
+
+        let front = AXSweeper.sorted([twinA, twinB, other]).map(\.id)
+        let back = AXSweeper.sorted([twinB, twinA, other]).map(\.id)
+        check("the order does not depend on which twin was reported first",
+              front == back, "\(front) vs \(back)")
+        check("the twins are ordered by window id", front == [99, 3750, 3901], "\(front)")
+
+        // The consequence, end to end: strip-order cycling must walk the whole
+        // capsule rather than bouncing between the twins. Standing on one twin
+        // and stepping repeatedly has to reach every window.
+        let store = freshStore()
+        guard store.groups.count >= 2 else { check("a group exists", false); return }
+        let group = store.groups[1].id
+        let windows = AXSweeper.sorted([twinA, twinB, other])
+        store.windows = windows
+        store.noteWindowRefs(windows)
+        for window in windows { store.add(window.id, to: group) }
+        // Stacked, which is the reported configuration and the one that matters:
+        // `stackApp` takes its members' own order keys away, so the windows are
+        // unranked and `applyManualOrder` lays them out in the order the sweep
+        // handed over. With them individually ranked the arrangement pins them
+        // and no z-order churn can be seen at all — which is exactly how a
+        // fixture here passes while asserting nothing.
+        store.stackApp(bundleID: "com.browser", in: group)
+        check("stacking leaves the windows unranked",
+              !store.groups.contains { $0.id == group && $0.order.contains("w99") })
+
+        store.cycleOrder = .stripOrder
+        store.focusedWindowID = twinA.id
+        store.settleFocusForTesting()
+
+        var visited: [CGWindowID] = [twinA.id]
+        for _ in 0..<2 {
+            let candidates = store.cycleCandidates(appOnly: true)
+            let next = candidates[store.cycleStartIndex(candidates, reversed: false)]
+            store.focusedWindowID = next.id
+            store.settleFocusForTesting()
+            visited.append(next.id)
+            // The raise, modelled: `kAXWindowsAttribute` is front-to-back, so the
+            // window just raised is the one its application reports first on the
+            // next sweep. Feeding that back through the sort is the whole point —
+            // without the id tiebreak it is what swapped the twins, and a fixture
+            // that sorted once would pass with the fix reverted.
+            let raised = store.windows.filter { $0.id == next.id }
+                + store.windows.filter { $0.id != next.id }
+            store.windows = AXSweeper.sorted(raised)
+        }
+        check("stepping twice from a twin reaches all three windows",
+              Set(visited).count == 3, "\(visited)")
     }
 
     /// App-scoped cycling and whether it leaves the group.
@@ -2118,6 +3123,35 @@ enum SelfTest {
         check("an unknown cycle order does not fail the file", salvaged != nil)
         check("groups survive it", salvaged?.groups.first?.name == "Keep")
         check("and it falls back to the default", salvaged?.cycleOrder == .recentlyUsed)
+    }
+
+    /// The switcher's grid/list style, same shape as `cyclingPersistence`.
+    private static func switcherStylePersistence() {
+        var state = PersistedState()
+        state.switcherStyle = .list
+        guard let data = try? JSONEncoder().encode(state),
+              let back = try? JSONDecoder().decode(PersistedState.self, from: data)
+        else { return check("switcher style round-trips", false) }
+        check("switcher style round-trips", back.switcherStyle == .list)
+
+        let legacy = """
+        {"groups":[{"id":"A","name":"Old","colorIndex":1,
+          "members":[{"bundleID":"x","title":"t"}]}]}
+        """
+        guard let old = try? JSONDecoder().decode(PersistedState.self, from: Data(legacy.utf8))
+        else { return check("a file predating switcher style decodes", false) }
+        check("a file predating switcher style decodes", old.groups.count == 1)
+        check("switcher style defaults to grid", old.switcherStyle == .grid)
+
+        // An unknown raw value must fall back, not fail the file — the same
+        // trap `cycleOrder` guards against.
+        let future = """
+        {"groups":[{"id":"A","name":"Keep","colorIndex":1,"members":[]}],"switcherStyle":"someLaterMode"}
+        """
+        let salvaged = try? JSONDecoder().decode(PersistedState.self, from: Data(future.utf8))
+        check("an unknown switcher style does not fail the file", salvaged != nil)
+        check("groups survive it", salvaged?.groups.first?.name == "Keep")
+        check("and it falls back to the default", salvaged?.switcherStyle == .grid)
     }
 
     // MARK: - App stacks
@@ -2605,6 +3639,47 @@ enum SelfTest {
               "\(held?.order.count ?? -1) entries")
     }
 
+    /// Two windows open at once can share an exact title — two Terminal tabs,
+    /// two blank documents — which makes them two distinct `savedOrder` slots
+    /// carrying different window ids. `pruneDeadMembers` used to dedupe that
+    /// list on app+title, the identity `savedMembers` correctly collapses on,
+    /// and doing the same to `savedOrder` silently deleted one of the two: its
+    /// slot never rebinds, so on the next relaunch it is drawn beside its
+    /// sibling instead of at its saved position. Fails with app+title keying
+    /// reinstated; passes because the dedupe now keys on `OrderRef` itself,
+    /// which differs between the two because their window ids do.
+    private static func savedOrderKeepsDistinctSameTitledWindows() {
+        let a = WindowInfo.testInstance(id: 4001, bundleID: "com.term", title: "Same Title", pid: 4001)
+        let b = WindowInfo.testInstance(id: 4002, bundleID: "com.term", title: "Same Title", pid: 4002)
+        let c = WindowInfo.testInstance(id: 4003, bundleID: "com.other", title: "Different", pid: 4003)
+        let windows = [a, b, c]
+
+        let store = freshStore()
+        guard store.groups.count >= 2 else { return check("a group exists", false) }
+        let group = store.groups[1].id
+        store.windows = windows
+        store.noteWindowRefs(windows)
+        for window in windows { store.add(window.id, to: group) }
+        let arrangement = [a, c, b].map { "w\($0.id)" }
+        store.setOrder(arrangement, in: group)
+        store.saveNow()
+
+        // Relaunch: the periodic prune fires on its own schedule and is not
+        // gated on restore progress, so it can run while both "Same Title"
+        // slots are still unbound — which is exactly when the old dedupe threw
+        // one away, before `restorePass` ever got a chance to claim it.
+        let relaunched = AppStore()
+        relaunched.windows = windows
+        relaunched.noteWindowRefs(windows)
+        relaunched.pruneDeadMembers()
+        _ = relaunched.restorePass(against: windows)
+        relaunched.saveNow()
+
+        check("both same-titled windows keep their own saved-order slot",
+              relaunched.order(in: group) == arrangement,
+              "\(relaunched.order(in: group))")
+    }
+
     /// A stacked app's launcher must still stand aside, and its windows must stop
     /// competing for titles.
     private static func appStackInteractions() {
@@ -2791,6 +3866,181 @@ enum SelfTest {
         check("the peek stage honours the preview mode", !panel.hasPendingPeekForTesting)
         panel.mode = .thumbnailAndPeek
         panel.hide()
+    }
+
+    /// The peek's border is drawn inside the panel, so the panel is still the
+    /// window's own rect to the point.
+    ///
+    /// The illusion is that the window came forward while the real one never
+    /// moved, and it only holds while the image is where the window is. A border
+    /// is exactly the kind of decoration that breaks it: `stroke` straddles the
+    /// boundary and an outset shadow or padding would grow the frame, either of
+    /// which draws the picture off its own window by a point or two — visible as
+    /// a shimmer at the edges precisely when the window is buried and there is
+    /// something behind it to disagree with.
+    ///
+    /// Appearance is not reachable from here; the frame is, and the frame is the
+    /// half that can be wrong silently.
+    private static func peekSitsExactlyOnItsWindow() {
+        let peek = PeekOverlayController()
+        // Derived from the screen, not written down. A literal rect tall enough
+        // to look like a real window ran off the top on a laptop display, and
+        // AppKit silently constrains a panel back onto the screen — so the first
+        // version of this failed on the fixture rather than on the code. A real
+        // window's rect is on screen by definition, which is the case worth
+        // asserting.
+        let visible = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let rect = visible.insetBy(dx: 120, dy: 90)
+        peek.show(image: NSImage(size: NSSize(width: 10, height: 10)), at: rect)
+
+        check("the peek panel is the window's rect exactly",
+              peek.frameForTesting == rect, "\(peek.frameForTesting) vs \(rect)")
+        check("the peek is up", peek.isVisible)
+
+        peek.hide()
+        check("hiding takes the peek down", !peek.isVisible)
+    }
+
+    /// "Title, then peek": the chip is the whole panel, and resting on it is the
+    /// escalation.
+    ///
+    /// The gesture already existed — `panelHover` never asked whether the panel
+    /// was expanded — and was unreachable in every mode that had it, because the
+    /// chip is replaced by the thumbnail after `thumbnailDelay`. What was
+    /// missing was a mode in which the chip *stays*, which is why the fix is a
+    /// case rather than a change to the peek path.
+    ///
+    /// `wantsThumbnail` is asserted first and deliberately: it read
+    /// `self != .off`, so the new mode was swept in by the negative form and the
+    /// panel would have grown out from under the pointer before it could be
+    /// rested on — the mode would have behaved as `.thumbnailAndPeek`, and every
+    /// peek assertion below would still have passed.
+    private static func chipPeeksWithoutAThumbnail() {
+        // The chip is all it draws, or there is nothing to rest on.
+        check("title-and-peek never expands to a thumbnail",
+              !PreviewMode.titleAndPeek.wantsThumbnail)
+        // The promise the mode exists to keep intact: "Title only" still
+        // requests nothing, which is why this is a fourth case and not a change
+        // to `.off`.
+        check("title-only still asks for no capture at all",
+              !PreviewMode.off.wantsThumbnail && !PreviewMode.off.wantsPeek)
+
+        let hover = HoverController()
+        hover.timings = .defaults
+        let a = WindowInfo.testInstance(id: 1, bundleID: "com.a", title: "A")
+        let hidden = WindowInfo.testInstance(id: 2, bundleID: "com.a", title: "B",
+                                             isMinimized: true)
+
+        // A/B'd against the whole change: with `titleAndPeek` absent from
+        // `wantsPeek` this is the check that fails, and it is the whole report.
+        hover.mode = .titleAndPeek
+        hover.entryHover(a, anchor: .zero, entering: true)
+        hover.panelHoverForTesting(true)
+        check("resting on the title chip schedules a peek",
+              hover.hasPendingPeekForTesting)
+
+        // Leaving ends it at once — the same dismissal contract the thumbnail
+        // has, since it is the same panel.
+        hover.panelHoverForTesting(false)
+        check("leaving the chip cancels the peek", !hover.hasPendingPeekForTesting)
+        hover.cancel()
+
+        // A minimised window has no rectangle on screen to draw over, exactly as
+        // in the stack list.
+        hover.entryHover(hidden, anchor: .zero, entering: true)
+        hover.panelHoverForTesting(true)
+        check("a minimised window's chip schedules nothing",
+              !hover.hasPendingPeekForTesting)
+        hover.cancel()
+
+        // And the modes that promise no peek still refuse one from the chip.
+        for mode in [PreviewMode.off, .thumbnail] {
+            hover.mode = mode
+            hover.entryHover(a, anchor: .zero, entering: true)
+            hover.panelHoverForTesting(true)
+            check("[\(mode)] the chip honours the preview mode",
+                  !hover.hasPendingPeekForTesting)
+            hover.cancel()
+        }
+    }
+
+    /// "Title only" in the stack list: nothing captured, and a row that is the
+    /// same tile with its picture taken out rather than a shape of its own.
+    ///
+    /// Both halves were wrong at once. `mode` was consulted only for the peek,
+    /// so the one mode that promises Screen Recording is never requested ran a
+    /// capture per row; and gating the capture alone left the tile reserving a
+    /// full-height frame for a picture it would never draw. The heights are
+    /// asserted against each other rather than against literals — the fix that
+    /// caused the second report was a pair of invented constants (38 and 78)
+    /// that no other panel shared.
+    private static func appStackTitleOnly() {
+        let panel = AppStackPanel()
+        let a = WindowInfo.testInstance(id: 1, bundleID: "com.a", title: "A")
+        let b = WindowInfo.testInstance(id: 2, bundleID: "com.a",
+                                        title: "A much longer window title than A")
+
+        // A row is the single-window hover chip, not a tile of this panel's own.
+        // The two are meant to be one object seen once and seen several times,
+        // and this panel has twice grown geometry of its own — a 158x122 picture
+        // tile, then a 158x78 box with an icon adrift in it.
+        check("a list row is the hover chip's own height",
+              AppStackPanel.listRowHeight == HoverController.captionHeight)
+
+        StripWarmth.shared.hold("selftest")
+
+        // The list never captures, in any mode. It used to draw a thumbnail per
+        // row and gate that on `previewMode`, which meant "Title only" depended
+        // on a flag being remembered in three places. A list of titles cannot
+        // want a picture, so the mode has nothing to gate here and the promise
+        // that Screen Recording is never requested holds by construction.
+        for mode in [PreviewMode.thumbnailAndPeek, .thumbnail, .titleAndPeek, .off] {
+            panel.mode = mode
+            panel.hover(bundleID: "com.a", name: "A", windows: [a, b],
+                        anchor: .zero, entering: true, timings: .defaults)
+            check("[\(mode)] the stack list is up", panel.isVisible)
+            check("[\(mode)] the list holds no images", panel.model.images.isEmpty)
+            panel.model.onNeedsImage?(a)
+            check("[\(mode)] and asks for no capture", panel.model.loading.isEmpty)
+            panel.hide()
+        }
+
+        // Two windows, so the plate is two rows tall — and a third makes it
+        // exactly one row taller. Sizing the plate from a different number than
+        // the rows are drawn with is how the title-only box ended up tall and
+        // empty, so the relation is asserted rather than the absolute value.
+        panel.mode = .off
+        panel.hover(bundleID: "com.a", name: "A", windows: [a, b],
+                    anchor: .zero, entering: true, timings: .defaults)
+        let twoRows = panel.contentHeightForTesting
+        let twoRowWidth = panel.model.rowWidth
+        panel.hide()
+
+        let c = WindowInfo.testInstance(id: 3, bundleID: "com.a", title: "C")
+        panel.hover(bundleID: "com.a", name: "A", windows: [a, b, c],
+                    anchor: .zero, entering: true, timings: .defaults)
+        check("a third window makes the plate exactly one row taller",
+              panel.contentHeightForTesting - twoRows == AppStackPanel.listRowHeight + 1,
+              "\(panel.contentHeightForTesting) vs \(twoRows)")
+        // The long title is still the longest, so the width must not have moved
+        // just because a short row joined it.
+        check("width follows the longest title, not the row count",
+              panel.model.rowWidth == twoRowWidth,
+              "\(panel.model.rowWidth) vs \(twoRowWidth)")
+        panel.hide()
+
+        // A stack of identical short titles must still be readable, not a
+        // sliver the width of the word "New Tab".
+        let short = (1...3).map {
+            WindowInfo.testInstance(id: CGWindowID(10 + $0), bundleID: "com.a", title: "New Tab")
+        }
+        panel.hover(bundleID: "com.a", name: "A", windows: short,
+                    anchor: .zero, entering: true, timings: .defaults)
+        check("a short-titled stack still gets a readable width",
+              panel.model.rowWidth >= AppStackPanel.listMinWidth,
+              "\(panel.model.rowWidth)")
+        panel.hide()
+        StripWarmth.shared.release("selftest", staying: 0)
     }
 
     // MARK: - ⌥Tab
@@ -3125,6 +4375,133 @@ enum SelfTest {
     }
 
 
+    /// **A tile that stands for several windows must be draggable between
+    /// capsules, and it must arrive whole.**
+    ///
+    /// `moveItem(_:from:to:)` matched `w` and `p` and nothing else, so a stack
+    /// (`s<bundle>`) and a cluster (`c<uuid>`) both fell through every branch:
+    /// the drop landed, returned `true`, and did nothing. A stacked application
+    /// could not be moved out of its capsule at all — reported on VS Code,
+    /// stacked in Main and undraggable to Actelligent. The cluster half arrived
+    /// with the cluster's own order key; before that a cluster ranked by its lead
+    /// member, so the drag moved that one window and left the rest behind, which
+    /// is the same fault with a different symptom.
+    ///
+    /// Both halves are asserted from the *drawn row* rather than from the
+    /// membership sets, because the failure the user sees is a tile that will not
+    /// move, and a check on `memberIDs` alone would pass on a stack whose rule
+    /// stayed behind and unfolded into four loose tiles on arrival.
+    private static func aMultiWindowTileDragsBetweenCapsules() {
+        let store = freshStore()
+        guard store.groups.count >= 3 else { return check("two groups exist", false) }
+        let main = store.main.id
+        let work = store.groups[1].id
+
+        let code = (0..<3).map { index in
+            WindowInfo.testInstance(id: CGWindowID(600 + index), bundleID: "com.microsoft.VSCode",
+                                    title: "Project \(index)", pid: 11)
+        }
+        let other = WindowInfo.testInstance(id: 610, bundleID: "com.other", title: "Other", pid: 12)
+        store.windows = code + [other]
+        store.noteWindowRefs(code + [other])
+        store.stackApp(bundleID: "com.microsoft.VSCode", in: main)
+
+        // The precondition, asserted rather than assumed: a stack needs two live
+        // windows to fold, and a case that never draws one would pass with the
+        // fix reverted.
+        let before = items(store, in: main)
+        check("Main draws the stack to begin with", before.contains { $0.isStack }, "\(before.map(\.orderKey))")
+
+        store.moveItem("scom.microsoft.VSCode", from: main, to: work)
+        check("every window of the stack joined the target",
+              code.allSatisfy { store.isMember($0.id, of: work) })
+        check("and none was left in the source",
+              code.allSatisfy { !store.isMember($0.id, of: main) })
+        let stacked = items(store, in: work)
+        check("it arrives as a stack, not as loose tiles",
+              stacked.contains { $0.isStack }, "\(stacked.map(\.orderKey))")
+        check("the source no longer draws it",
+              !items(store, in: main).contains { $0.isStack })
+        // The rule is a standing instruction about that capsule, so dragging the
+        // windows away does not revoke it.
+        check("the source keeps its own stack rule",
+              store.isStacked("com.microsoft.VSCode", in: main))
+
+        // A cluster travels whole: the windows *and* the list the user built.
+        store.add(600, to: main)
+        store.add(601, to: main)
+        store.combine(601, into: 600, in: main)
+        guard let cluster = store.groups.first(where: { $0.id == main })?.clusters.first else {
+            return check("a cluster was built in Main", false)
+        }
+        check("Main draws the cluster to begin with",
+              items(store, in: main).contains { $0.isCluster })
+
+        store.moveItem("c\(cluster.id.uuidString)", from: main, to: work)
+        check("the cluster's windows joined the target",
+              store.isMember(600, of: work) && store.isMember(601, of: work))
+        check("the cluster itself moved with them",
+              store.groups.first { $0.id == work }?.clusters.contains { $0.id == cluster.id } == true)
+        check("and the source no longer owns it",
+              store.groups.first { $0.id == main }?.clusters.isEmpty == true)
+        check("the source keeps no dead cluster key",
+              !store.order(in: main).contains("c\(cluster.id.uuidString)"),
+              "\(store.order(in: main))")
+        check("the target ranks it by its own key",
+              store.order(in: work).contains("c\(cluster.id.uuidString)"),
+              "\(store.order(in: work))")
+    }
+
+    /// **A hover that the content moved into is not a hover.**
+    ///
+    /// Both switcher panels keep the selection ring on screen by scrolling to it
+    /// whenever the selection changes, and both let the pointer move the
+    /// selection. Unguarded, those two make a loop: a wheel notch slides a new
+    /// cell under a resting cursor, its `onHover` fires, the selection jumps
+    /// there, the list re-centres on it, another cell arrives under the cursor.
+    /// The list snaps back on every notch and cannot be scrolled at all — and the
+    /// same loop runs from the keyboard, dragging the selection back to whatever
+    /// the pointer is resting on after each tap. Reported on ⌥Tab as "I can't
+    /// scroll, it sticks to the cursor".
+    ///
+    /// Not reachable through the panels themselves — they need a real pointer and
+    /// a run loop — so the decision is lifted out into `PointerGate`, which is
+    /// the part that was wrong.
+    private static func aStillPointerDoesNotHover() {
+        let shown = NSPoint(x: 100, y: 100)
+
+        // The panel opening under the cursor must not seize the selection.
+        check("a hover at the point the panel opened at is ignored",
+              !PointerGate.accepts(shown, shownAt: shown, lastAccepted: nil))
+        check("and so is one a hand's tremor away",
+              !PointerGate.accepts(NSPoint(x: 102, y: 101), shownAt: shown, lastAccepted: nil))
+        check("a deliberate move is not",
+              PointerGate.accepts(NSPoint(x: 140, y: 100), shownAt: shown, lastAccepted: nil))
+
+        // The bug: content scrolling under a pointer that has not moved reports
+        // the identical screen point.
+        let resting = NSPoint(x: 140, y: 100)
+        check("a second hover from the very same point is content moving, not the pointer",
+              !PointerGate.accepts(resting, shownAt: shown, lastAccepted: resting))
+
+        // And the threshold here is exact, not the 4pt the first question uses:
+        // crossing into the next cell can be a couple of points, `onHover` fires
+        // once on entry, and a rejected hover is never retried — so a generous
+        // threshold would stop the selection following a slow drag.
+        check("but a slow drag into the next cell still counts",
+              PointerGate.accepts(NSPoint(x: 141, y: 100), shownAt: shown, lastAccepted: resting))
+
+        // The gate as the panels use it: reset on show, then one accept per
+        // genuine move.
+        var gate = PointerGate()
+        gate.reset(at: shown)
+        check("the gate ignores the cell that opened under the cursor",
+              !gate.accepts(shown))
+        check("it takes the first real move", gate.accepts(resting))
+        check("and rejects the re-centre that follows it", !gate.accepts(resting))
+        check("then takes the next real move", gate.accepts(NSPoint(x: 180, y: 100)))
+    }
+
     /// A folded group is absent from `sections`, so seeding a fresh arrangement
     /// from there gave it an empty row and the first drag did nothing visible
     /// while persisting a one-entry order.
@@ -3283,6 +4660,180 @@ enum SelfTest {
               store.groups[index].savedMembers.contains { $0.title == "Never comes back" })
         check("a matched reference is consumed",
               !store.groups[index].savedMembers.contains { $0.title == "Exact" })
+    }
+
+    // MARK: - Redraw cost
+
+    /// The "Group with" list is a property of the **capsule**, not of the tile
+    /// that opens it.
+    ///
+    /// It used to be built per window — a rank dictionary, two sorts and a
+    /// truncated title per candidate — for every tile on every redraw, which a
+    /// profile put at the largest single app-code cost inside the strip's
+    /// redraw, for a menu that is open for at most one tile and usually none.
+    /// The only thing that ever varied by window was which entry to mark as
+    /// "this one", and that is asked of the entry now.
+    ///
+    /// So the property to pin is that the list really is the same list, and that
+    /// marking it per window still answers correctly for every window in it.
+    private static func menuModelIsSharedAcrossACapsule() {
+        let store = freshStore()
+        guard store.groups.count >= 2 else { return check("a group exists", false) }
+        let group = store.groups[1].id
+
+        let a = WindowInfo.testInstance(id: 970, bundleID: "com.a", title: "A")
+        let b = WindowInfo.testInstance(id: 971, bundleID: "com.b", title: "B")
+        let c = WindowInfo.testInstance(id: 972, bundleID: "com.c", title: "C")
+        let all = [a, b, c]
+        store.windows = all
+        store.noteWindowRefs(all)
+        for window in all { store.add(window.id, to: group) }
+        store.setOrder(["w970", "w971", "w972"], in: group)
+
+        let targets = store.groupWithTargets(in: group)
+        check("every window of the capsule is offered", targets.count == 3)
+        check("the list is in strip order",
+              targets.map(\.windowID) == [970, 971, 972], "\(targets.map(\.windowID))")
+
+        // Equatable, and equal between calls. Without both, a tile carrying the
+        // list can never compare equal to itself between redraws — which is the
+        // mechanism that lets an unchanged tile skip its menu builder.
+        check("two builds of one capsule's list are equal",
+              store.groupWithTargets(in: group) == targets)
+
+        // The per-window half. One list, three different answers.
+        check("a window marks only itself",
+              targets.filter { $0.isSelf(971) }.map(\.windowID) == [971],
+              "\(targets.filter { $0.isSelf(971) }.map(\.windowID))")
+        check("and its neighbours are all selectable",
+              targets.filter { $0.windowID != 971 }.allSatisfy { !$0.isSelf(971) })
+        check("the same list answers for a different window",
+              targets.filter { $0.isSelf(972) }.map(\.windowID) == [972])
+
+        // A cluster is entered through any member, so it is "this one" for all
+        // of them — the case a naive `windowID ==` comparison would get wrong.
+        store.combine(970, into: 971, in: group)
+        let clustered = store.groupWithTargets(in: group)
+        guard let cluster = clustered.first(where: { $0.isCluster }) else {
+            return check("the capsule offers its cluster", false)
+        }
+        check("a cluster is not selectable from either member",
+              cluster.isSelf(970) && cluster.isSelf(971))
+        check("and is selectable from a window outside it", !cluster.isSelf(972))
+    }
+
+    /// A restore pass with nothing left to do must not write to `groups`.
+    ///
+    /// `@Observable` fires on assignment regardless of equality, so an
+    /// unconditional write here rebuilds the whole strip — and this pass runs on
+    /// every refresh for five minutes after launch, and longer whenever a group
+    /// still holds a reference to something that never reopens. Measured against
+    /// the perf log, the writes roughly doubled idle CPU across that window.
+    ///
+    /// The three pairs of assignments are guarded *separately* on purpose: a
+    /// slot can bind its key while the row itself does not move, and one
+    /// combined guard would drop the write that did happen.
+    private static func restorePassIsQuietWhenNothingChanged() {
+        let store = freshStore()
+        guard store.groups.count >= 2 else { return check("a group exists", false) }
+        let group = store.groups[1].id
+
+        let editor = WindowInfo.testInstance(id: 980, bundleID: "com.editor", title: "Editor")
+        let mail = WindowInfo.testInstance(id: 981, bundleID: "com.mail", title: "Mail")
+        let all = [editor, mail]
+        store.windows = all
+        store.noteWindowRefs(all)
+        for window in all { store.add(window.id, to: group) }
+        store.setOrder(["w980", "w981"], in: group)
+        store.saveNow()
+
+        // The relaunch, with everything back at once: one pass binds the lot.
+        let relaunched = AppStore()
+        relaunched.windows = all
+        relaunched.noteWindowRefs(all)
+        _ = relaunched.restorePass(against: all)
+        check("the arrangement came back", relaunched.order(in: group) == ["w980", "w981"],
+              "\(relaunched.order(in: group))")
+        check("membership came back",
+              relaunched.isMember(980, of: group) && relaunched.isMember(981, of: group))
+        // The precondition that makes the assertion below mean anything: the
+        // saved arrangement is still there to be walked. A pass over an *empty*
+        // savedOrder is quiet however the code is written.
+        check("the saved arrangement is still held",
+              relaunched.groups.first { $0.id == group }?.savedOrder.isEmpty == false)
+
+        var wrote = false
+        withObservationTracking { _ = relaunched.groups } onChange: { wrote = true }
+        _ = relaunched.restorePass(against: all)
+        check("a pass with nothing to do does not write `groups`", !wrote)
+
+        // And it is quiet without being inert: a window that arrives late still
+        // binds, which is the write the guards must not swallow.
+        let late = WindowInfo.testInstance(id: 982, bundleID: "com.chat", title: "Chat")
+        relaunched.groups[1].savedMembers = [
+            MemberRef(bundleID: "com.chat", title: "Chat", windowID: 982)
+        ]
+        relaunched.windows = all + [late]
+        relaunched.noteWindowRefs(all + [late])
+        _ = relaunched.restorePass(against: all + [late])
+        check("a late arrival still binds", relaunched.isMember(982, of: group))
+    }
+
+    /// Stale window descriptions are evicted on an install with **no clusters**.
+    ///
+    /// `pruneKnownRefs` was called from the bottom of `pruneClusters`, below its
+    /// early return for "no group has any clusters" — so for most installs it
+    /// was unreachable and `knownRefs` grew one entry per window ever seen for
+    /// the life of the process. `launcherBirthplace` walks that whole dictionary
+    /// per windowless app per refresh, so it gets slower with it.
+    private static func staleDescriptionsArePrunedWithoutClusters() {
+        let store = freshStore()
+        let windows = (1...500).map {
+            WindowInfo.testInstance(id: CGWindowID(4000 + $0), bundleID: "com.x", title: "W\($0)")
+        }
+        store.noteWindowRefs(windows)
+        check("no group has a cluster", store.groups.allSatisfy { $0.clusters.isEmpty })
+        check("descriptions accumulated past the threshold",
+              store.knownRefCountForTesting > 400, "\(store.knownRefCountForTesting)")
+
+        // Only one of them is still open, and nothing else refers to the rest.
+        store.windows = [windows[0]]
+        store.pruneClusters()
+        check("descriptions are evicted even with no clusters to prune",
+              store.knownRefCountForTesting <= 400, "\(store.knownRefCountForTesting)")
+        check("the live window keeps its description",
+              store.knownRefCountForTesting >= 1)
+    }
+
+    /// `windowCount` counts exactly what the capsule draws.
+    ///
+    /// Counted in place rather than through `windows(in:)`, which allocated the
+    /// filtered array only to ask for its `count`. Main is the half worth
+    /// asserting: its membership is the *complement* of everyone else's, so the
+    /// two branches are different code and only one of them is obvious.
+    private static func windowCountMatchesTheDrawnRow() {
+        let store = freshStore()
+        guard store.groups.count >= 3 else { return check("two groups exist", false) }
+        let work = store.groups[1]
+        let study = store.groups[2]
+
+        let all = (1...6).map {
+            WindowInfo.testInstance(id: CGWindowID(5000 + $0), bundleID: "com.x", title: "W\($0)")
+        }
+        store.windows = all
+        store.noteWindowRefs(all)
+        store.add(5001, to: work.id)
+        store.add(5002, to: work.id)
+        store.add(5003, to: study.id)
+
+        for group in store.groups {
+            check("\(group.name) counts what it draws",
+                  store.windowCount(of: group) == store.windows(in: group).count,
+                  "\(store.windowCount(of: group)) vs \(store.windows(in: group).count)")
+        }
+        check("a named capsule counts its own members",
+              store.windowCount(of: store.groups[1]) == 2)
+        check("Main counts the complement", store.windowCount(of: store.main) == 3)
     }
 
     // MARK: - Deck size

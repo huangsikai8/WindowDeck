@@ -48,6 +48,11 @@ enum Trace {
     enum Category: String {
         case app, engine, group, member, rebind, capture
         case hotkey, state, preview, ui, perf, crash, system
+        /// Changes to a capsule's manual arrangement. Nothing recorded ordering
+        /// at all, so a window whose slot moved on its own — across a sleep, a
+        /// prune or a restore — left no evidence anywhere and the question could
+        /// only be answered by guessing at the state file afterwards.
+        case order
     }
 
     // MARK: - Files

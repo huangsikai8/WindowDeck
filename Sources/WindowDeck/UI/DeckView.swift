@@ -16,6 +16,10 @@ struct DeckView: View {
     /// the preview panel escalates title → thumbnail → peek for a *single*
     /// window, so routing a stack through it would put two panels on screen.
     var onStackHover: (String, String, [WindowInfo], Bool, CGRect) -> Void = { _, _, _, _, _ in }
+    /// ⌘-click on any tile: open its titles list at once. Every tile, including a
+    /// single window — a one-row list is a small thing, and a gesture that works
+    /// on some icons and silently does nothing on others is worse than redundant.
+    var onShowList: (String, String, [WindowInfo], CGRect) -> Void = { _, _, _, _ in }
 
     @State private var dragging: String?
     /// Which capsule the current drag started in, so a drop elsewhere moves the
@@ -34,11 +38,25 @@ struct DeckView: View {
         // Computed once and threaded through: the spacing it chooses has to be
         // the spacing actually rendered, or the width it reserved won't match
         // what the strip draws and the last entries clip.
-        let layout = self.layout
+        //
+        // `sections` for the same reason, one level up. It was read twice per
+        // body — once to measure, once to draw — and each read rebuilds every
+        // capsule: `windows(in:)` per group, both folds, the launchers and
+        // `applyManualOrder`. Reading it once also removes a latent hazard,
+        // since the slots are handed back out by `section.items.count` and the
+        // two reads would misalign if they ever disagreed.
+        //
+        // `assignableGroups` and `collapsedGroups` map into a fresh array on
+        // every access, so a per-tile read could never compare equal between
+        // redraws and every tile carrying one counted as changed.
+        let sections = store.sections
+        let collapsed = store.collapsedGroups
+        let choices = store.assignableGroups
+        let layout = self.layout(sections, collapsed: collapsed)
 
         return Group {
             if store.isTrusted {
-                content(layout)
+                content(layout, sections: sections, collapsed: collapsed, choices: choices)
             } else {
                 permissionPrompt
             }
@@ -65,7 +83,10 @@ struct DeckView: View {
         .environment(\.deckMetrics, metrics)
     }
 
-    private func content(_ layout: DeckLayout.Result) -> some View {
+    private func content(_ layout: DeckLayout.Result,
+                         sections: [DeckSection],
+                         collapsed: [AppStore.CollapsedGroup],
+                         choices: [GroupChoice]) -> some View {
         HStack(spacing: layout.spacing) {
             GroupSelector(store: store, onNewGroup: onNewGroup, onEditGroups: onEditGroups)
 
@@ -75,7 +96,7 @@ struct DeckView: View {
             // changed, which is the one event that no longer exists — every
             // group is on screen at once. `layout()` also runs on every window
             // open and close, and animating those left the bar breathing.
-            pills(layout)
+            pills(layout, sections: sections, collapsed: collapsed, choices: choices)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, metrics.padding)
@@ -90,15 +111,18 @@ struct DeckView: View {
     /// Deliberately split into small functions with explicit return types. Written
     /// as one nested expression it type-checked for minutes without finishing,
     /// which reads exactly like a hung build.
-    private func pills(_ layout: DeckLayout.Result) -> some View {
+    private func pills(_ layout: DeckLayout.Result,
+                       sections: [DeckSection],
+                       collapsed: [AppStore.CollapsedGroup],
+                       choices: [GroupChoice]) -> some View {
         HStack(spacing: layout.spacing) {
-            ForEach(drawnSections(layout), id: \.section.id) { entry in
+            ForEach(drawnSections(layout, sections: sections), id: \.section.id) { entry in
                 if entry.section.dividerBefore {
                     Divider().frame(height: metrics.sectionDividerHeight)
                 }
-                pill(entry.section, slots: entry.slots, spacing: layout.spacing)
+                pill(entry, choices: choices, spacing: layout.spacing)
             }
-            overflowCluster(spacing: layout.spacing)
+            overflowCluster(collapsed, spacing: layout.spacing)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .leading) {
@@ -117,8 +141,8 @@ struct DeckView: View {
     /// is one control rather than a dot each: the point is to get several groups
     /// out of the way, not to open them one at a time.
     @ViewBuilder
-    private func overflowCluster(spacing: CGFloat) -> some View {
-        let collapsed = store.collapsedGroups
+    private func overflowCluster(_ collapsed: [AppStore.CollapsedGroup],
+                                 spacing: CGFloat) -> some View {
         let hiddenWindows = collapsed.reduce(0) { $0 + $1.count }
         if !collapsed.isEmpty {
             Divider().frame(height: metrics.sectionDividerHeight)
@@ -168,30 +192,44 @@ struct DeckView: View {
     private struct SectionSlots: Identifiable {
         let section: DeckSection
         let slots: [DeckLayout.Slot]
+        /// What the windows of this capsule can be merged with. Held per section
+        /// because the answer is the same for every tile in it — the window was
+        /// only ever passed in to mark its own entry, and that is asked of the
+        /// entry now. Built per tile, this was the largest single app-code cost
+        /// inside the strip's redraw.
+        let groupWithTargets: [AppStore.GroupWithTarget]
         var id: String { section.id }
     }
 
     /// Hands the flat slot list back out to the sections that produced it.
-    private func drawnSections(_ layout: DeckLayout.Result) -> [SectionSlots] {
+    private func drawnSections(_ layout: DeckLayout.Result,
+                               sections: [DeckSection]) -> [SectionSlots] {
         var remaining = layout.slots[...]
         var result: [SectionSlots] = []
-        for section in store.sections {
+        for section in sections {
             var take = Array(remaining.prefix(section.items.count))
             remaining = remaining.dropFirst(section.items.count)
             // Stamp the section onto each slot: the same window is drawn once per
             // group it belongs to, and those copies must not share an identity.
             for index in take.indices { take[index].sectionID = section.id }
-            result.append(SectionSlots(section: section, slots: take))
+            // Every section names a capsule, so the empty list is unreachable;
+            // it is written this way rather than force-unwrapped because nothing
+            // about the type says so.
+            let targets = section.groupID.map { store.groupWithTargets(in: $0) } ?? []
+            result.append(SectionSlots(section: section, slots: take,
+                                       groupWithTargets: targets))
         }
         return result
     }
 
-    private func pill(_ section: DeckSection,
-                      slots: [DeckLayout.Slot],
+    private func pill(_ entry: SectionSlots,
+                      choices: [GroupChoice],
                       spacing: CGFloat) -> some View {
-        HStack(spacing: spacing) {
-            ForEach(slots) { slot in
-                draggableSlot(slot, section: section)
+        let section = entry.section
+        return HStack(spacing: spacing) {
+            ForEach(entry.slots) { slot in
+                draggableSlot(slot, section: section, choices: choices,
+                              groupWithTargets: entry.groupWithTargets)
             }
         }
         .padding(.horizontal, section.isPill ? metrics.pillInset : 0)
@@ -234,8 +272,12 @@ struct DeckView: View {
     /// One drag implementation for both views. `groupID` is the pill the slot is
     /// drawn in, so a drop can tell a reorder from a move between groups.
     @ViewBuilder
-    private func draggableSlot(_ slot: DeckLayout.Slot, section: DeckSection) -> some View {
-        slotView(slot, section: section)
+    private func draggableSlot(_ slot: DeckLayout.Slot,
+                               section: DeckSection,
+                               choices: [GroupChoice],
+                               groupWithTargets: [AppStore.GroupWithTarget]) -> some View {
+        slotView(slot, section: section, choices: choices,
+                 groupWithTargets: groupWithTargets)
             .onDrag {
                 dragging = slot.item.orderKey
                 draggingFromGroup = section.groupID
@@ -297,23 +339,36 @@ struct DeckView: View {
     }
 
     @ViewBuilder
-    private func slotView(_ slot: DeckLayout.Slot, section: DeckSection) -> some View {
+    private func slotView(_ slot: DeckLayout.Slot,
+                          section: DeckSection,
+                          choices: [GroupChoice],
+                          groupWithTargets: [AppStore.GroupWithTarget]) -> some View {
         // The capsule the slot is drawn in, which is what every operation on it
         // acts on. Never "the current group": that distinction is the one this
         // file got wrong four times.
         let sectionGroupID = section.groupID
         switch slot.item {
         case .window(let window):
+            // The capsule this window is a member of, resolved once. It was
+            // looked up three times per tile and each lookup scans the member
+            // sets and hands back a whole `DeckGroup` by value.
+            //
+            // Deliberately not folded into `sectionTint(section)`: a window's
+            // tint comes from the group it is *in*, a section's from the capsule
+            // it is *drawn in*, and those agree only because a window is drawn
+            // in exactly one capsule. Collapsing the two is how "the group on
+            // screen is not the group being acted on" comes back.
+            let owner = store.group(of: window.id)
             EntryTile(
                 window: window,
                 width: slot.width,
                 showsTitle: slot.showsTitle,
                 iconSize: slot.iconSize,
-                groups: store.assignableGroups,
-                memberGroupID: store.group(of: window.id).id,
+                groups: choices,
+                memberGroupID: owner.id,
                 isDragging: dragging == slot.item.orderKey,
                 isFocused: store.focusedWindowID == window.id,
-                tint: store.group(of: window.id).displayColor,
+                tint: owner.displayColor,
                 onActivate: { onActivate(window) },
                 // Filing into a capsule *moves* the window, so picking the one
                 // it is already in would be a no-op — `add` handles that.
@@ -328,8 +383,11 @@ struct DeckView: View {
                     guard let bundleID = window.bundleID else { return false }
                     return store.isPinned(bundleID, in: groupID)
                 },
-                pinTargets: [store.pinTarget(for: window.id)],
-                groupWithTargets: store.groupWithTargets(for: window.id, in: sectionGroupID),
+                // The capsule to pin this window's app into is the one it is
+                // drawn in. A window is only ever in one, so there is nothing
+                // to choose between.
+                pinTargets: [GroupChoice(owner)],
+                groupWithTargets: groupWithTargets,
                 onGroupWith: { store.combine($0, into: window.id, in: sectionGroupID) },
                 stackableCount: window.bundleID.flatMap {
                     store.stackableWindowCount(for: $0, in: sectionGroupID)
@@ -337,6 +395,13 @@ struct DeckView: View {
                 onStack: {
                     guard let bundleID = window.bundleID else { return }
                     store.stackApp(bundleID: bundleID, in: sectionGroupID)
+                },
+                onShowList: { rect in
+                    // A single window's list is one row. Kept rather than skipped
+                    // so the gesture means the same thing on every icon — one
+                    // that works on some tiles and silently does nothing on
+                    // others is worse than one that is occasionally redundant.
+                    onShowList("w\(window.id)", window.appName, [window], rect)
                 }
             )
 
@@ -399,8 +464,20 @@ struct DeckView: View {
                 onRename: { onRenameCluster(cluster) },
                 onRemove: { store.removeFromCluster($0.id) },
                 onHover: { hovering, frame in
-                    // The first member stands in for the cluster on hover.
-                    if let first = members.first { onHover(first, hovering, frame) }
+                    // The whole cluster, listed — not its first member standing
+                    // in for it. A cluster is several windows the user put
+                    // together by hand, so "which one do you want" is exactly
+                    // the question hovering it asks, and answering with a single
+                    // preview of whichever window happened to be first answered
+                    // a different one. Same panel as a stacked application's,
+                    // keyed by the cluster's own id so the two cannot collide.
+                    onStackHover("c\(cluster.id.uuidString)",
+                                 cluster.displayName(resolving: members),
+                                 members, hovering, frame)
+                },
+                onShowList: { rect in
+                    onShowList("c\(cluster.id.uuidString)",
+                               cluster.displayName(resolving: members), members, rect)
                 }
             )
 
@@ -409,6 +486,10 @@ struct DeckView: View {
             // *row* keeps the leftmost member's position while the menu and the
             // hover list read most-recent-first.
             let byRecency = store.stackWindowsByRecency(members)
+            // The tile opens the most recent window; the list shows the
+            // arrangement. Two different questions, so two different orders —
+            // and the list's is the one the user set by dragging.
+            let inArrangement = store.stackWindowsInArrangement(members, in: sectionGroupID)
             AppStackTile(
                 name: members.first?.appName ?? bundleID,
                 icon: members.first?.icon,
@@ -428,25 +509,29 @@ struct DeckView: View {
                 onUnstack: { store.unstackApp(bundleID: bundleID, in: sectionGroupID) },
                 onHover: { hovering, frame in
                     onStackHover(bundleID, members.first?.appName ?? bundleID,
-                                 byRecency, hovering, frame)
+                                 inArrangement, hovering, frame)
+                },
+                onShowList: { rect in
+                    onShowList(bundleID, members.first?.appName ?? bundleID,
+                               inArrangement, rect)
                 }
             )
         }
     }
 
-    private var layout: DeckLayout.Result {
+    private func layout(_ sections: [DeckSection],
+                        collapsed: [AppStore.CollapsedGroup]) -> DeckLayout.Result {
         // Always measured on the flattened list, so the whole row is sized in one
         // pass regardless of how it is bucketed. A capsule that budgeted its own
         // width would let the row grow past the strip's edge.
-        let sections = store.sections
-        return DeckLayout.compute(
+        DeckLayout.compute(
             items: sections.flatMap(\.items),
             pinnedCount: 0,
             titlesEnabled: store.showTitles,
             maxWidth: DeckMetrics.maxWidth(),
             pillCount: sections.filter(\.isPill).count,
-            collapsedCount: store.collapsedGroups.count,
-            collapsedWindows: store.collapsedGroups.reduce(0) { $0 + $1.count },
+            collapsedCount: collapsed.count,
+            collapsedWindows: collapsed.reduce(0) { $0 + $1.count },
             sectionCount: sections.count,
             dividerCount: sections.filter(\.dividerBefore).count,
             metrics: metrics

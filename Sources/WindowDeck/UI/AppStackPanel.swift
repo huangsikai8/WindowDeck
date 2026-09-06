@@ -69,6 +69,13 @@ final class AppStackPanel {
     /// hover, like the timings, so Settings applies without a restart.
     var mode: PreviewMode = .thumbnailAndPeek
 
+    /// Opened by a deliberate ⌘-click rather than by hovering.
+    ///
+    /// A list you asked for must not evaporate because the pointer drifted off
+    /// the tile, so while this is set the hover-exit path leaves the panel
+    /// alone and only a click elsewhere, Escape, or picking a row closes it.
+    private var isPinnedOpen = false
+
     /// Same tile as the switcher's grid, deliberately. These are windows of one
     /// application, so the *content* is what tells them apart — Chrome titles are
     /// routinely identical — and the switcher already sizes a window preview
@@ -76,6 +83,47 @@ final class AppStackPanel {
     static let tileWidth = SwitcherPanel.tileWidth
     static let tileHeight = SwitcherPanel.tileHeight
     static let tileSpacing: CGFloat = 6
+    /// A list row is the single-window hover chip: same height, same corner.
+    /// Taken from `HoverController` rather than restated, because the two are
+    /// meant to be the same object seen once and seen several times.
+    static let listRowHeight = HoverController.captionHeight
+    static let listRowCornerRadius: CGFloat = 7
+    static let listMinWidth: CGFloat = 180
+    /// Past this the panel scrolls rather than growing. A stack of thirty
+    /// windows would otherwise be taller than the screen, and a list anchored
+    /// above the strip grows *upward* — so an unbounded one walks off the top.
+    static let listMaxRows = 12
+    /// Inset between a tile's frame and its contents, and one corner radius for
+    /// a tile in either mode. Named rather than written twice because the
+    /// title-only row is built from them instead of from numbers of its own.
+    static let tilePadding: CGFloat = 7
+    static let tileCornerRadius: CGFloat = 10
+    /// What a tile spends on everything that is *not* the image: `tilePadding`
+    /// top and bottom, the gap under the picture, and the title line. The
+    /// switcher's own tile takes the same amount off its height, which is where
+    /// this number has always lived — it is named here so both users of it can
+    /// be seen to be the same thing.
+    static let tileChromeHeight: CGFloat = 46
+    static let thumbWidth = tileWidth - 22
+    static let thumbHeight = tileHeight - tileChromeHeight
+    /// "Title only" reserves nothing for an image, so the row *is* that chrome:
+    /// the same tile with the picture taken out, same padding, same title line.
+    ///
+    /// Deriving it is the point. Inventing a height here drew a 158x78 box with
+    /// an app icon floating in the middle of it — a shape no other panel in the
+    /// app has — which is what "not the same style as everything else" was
+    /// describing. It also lands within 2pt of the hover preview's own
+    /// title-only chip (`HoverController.captionHeight` in this padding), which
+    /// is the panel this one is modelled on.
+    static let titleOnlyTileHeight = tileChromeHeight
+
+    /// Height of the row of tiles — the only part of the plate that changes
+    /// with the preview mode. Shared by the panel's sizing and by the tile
+    /// itself, so the frame drawn can never be a different height from the
+    /// frame measured.
+    static func rowHeight(showsThumbnails: Bool) -> CGFloat {
+        showsThumbnails ? tileHeight : titleOnlyTileHeight
+    }
     private static let plateInset: CGFloat = 12
     /// One row, always. Past this the row scrolls sideways rather than wrapping:
     /// a second row moves every tile in the first one down as the panel grows,
@@ -109,9 +157,6 @@ final class AppStackPanel {
             self?.hide()
             self?.onSelect?(window)
         }
-        model.onNeedsImage = { [weak self] window in
-            self?.captureIfNeeded(window)
-        }
         model.onHoverPanel = { [weak self] hovering in
             guard let self else { return }
             isOverPanel = hovering
@@ -136,6 +181,11 @@ final class AppStackPanel {
         return !showWork.isCancelled
     }
 
+    /// The plate's content height, for the self-test. The panel is private and
+    /// its size is the only thing about the plate the preview mode changes, so
+    /// this is the one place the sizing can be caught disagreeing with the tile.
+    var contentHeightForTesting: CGFloat { panel.contentView?.frame.height ?? 0 }
+
     /// Whether a peek is still scheduled for a row, on the same terms and for
     /// the same reason as `hasPendingShowForTesting`.
     var hasPendingPeekForTesting: Bool {
@@ -156,6 +206,14 @@ final class AppStackPanel {
     ///   every stack crossed.
     func hover(bundleID: String, name: String, windows: [WindowInfo],
                anchor: CGRect, entering: Bool, timings: HoverTimings) {
+        // A list opened by ⌘-click is not the pointer's to take away. Hovering
+        // elsewhere on the strip leaves it exactly where it is; it goes when the
+        // user says so, which is a click outside, Escape, or picking a row.
+        if isPinnedOpen {
+            // Except for the tile it belongs to: re-entering it must not
+            // re-present and rebuild the list under the cursor either.
+            return
+        }
         guard entering else {
             // Sliding from one tile to the next, SwiftUI delivers the new tile's
             // enter *before* the old tile's exit — so a stale exit must not
@@ -193,9 +251,15 @@ final class AppStackPanel {
         // somewhere else on the bar — show at once. Without this the row was
         // instant tile after tile and then stalled at a stacked app, which reads
         // as the stack being broken rather than as a deliberate delay.
-        let warm = StripWarmth.shared.isWarm
+        // ⌘ held is a deliberate "show me now", so it earns the wait the same way
+        // an already-open panel does. The delay exists only to stop a panel
+        // firing on a pointer merely crossing the bar, and a held modifier has
+        // settled that question as surely as warmth has — so this reuses the
+        // warm path rather than adding a second way to skip the timer.
+        let commandHeld = NSEvent.modifierFlags.contains(.command)
+        let warm = StripWarmth.shared.isWarm || commandHeld
         Trace.debug(.preview,
-                    "stack enter \(bundleID) windows=\(windows.count) warm=\(warm) "
+                    "stack enter \(bundleID) windows=\(windows.count) warm=\(warm) cmd=\(commandHeld) "
                     + "delay=\(warm ? 0 : timings.thumbnailDelay)")
         if warm {
             present(bundleID: bundleID, name: name, windows: windows, anchor: anchor)
@@ -209,21 +273,75 @@ final class AppStackPanel {
         DispatchQueue.main.asyncAfter(deadline: .now() + timings.thumbnailDelay, execute: work)
     }
 
+    /// Opens the list at once, with no hover delay and no warmth to earn.
+    ///
+    /// The hover path exists to avoid firing on a pointer merely crossing the
+    /// bar, and a ⌘-click has already settled that question — waiting after one
+    /// would be waiting for nothing.
+    /// Which window to tick: the one this icon would bring forward, which is the
+    /// most recently used of the windows listed.
+    ///
+    /// Deliberately *not* the globally focused window. Keying on that meant a
+    /// list had no tick at all whenever you were working in some other
+    /// application — ⌘-click Chrome from VS Code and nothing was marked, and a
+    /// single-window list was never ticked either, which read as the feature
+    /// being missing rather than as the condition being wrong. Set from the
+    /// store on every hover and ⌘-click, like the timings and the mode.
+    var currentWindowID: CGWindowID?
+
+    func showNow(bundleID: String, name: String, windows: [WindowInfo], anchor: CGRect,
+                 timings: HoverTimings, mode: PreviewMode) {
+        self.timings = timings
+        self.mode = mode
+        warmWindow = timings.warmWindow
+        showWork?.cancel()
+        hideWork?.cancel()
+        current = bundleID
+        isPinnedOpen = true
+        present(bundleID: bundleID, name: name, windows: windows, anchor: anchor)
+        watchForDismissal()
+    }
+
     private func present(bundleID: String, name: String,
                          windows: [WindowInfo], anchor: CGRect) {
         StripWarmth.shared.hold("appStack")
         model.bundleID = bundleID
         model.appName = name
         model.windows = windows
-        model.refreshImages()
+        model.currentWindowID = currentWindowID
+        // No image is fetched for the list at all any more: a row is a title.
+        // The peek is still the escalation, and it is gated by `mode.wantsPeek`
+        // where it always was — so "Title only" costs nothing here by
+        // construction rather than by a flag that has to be remembered.
+        model.showsThumbnails = false
+        model.images = [:]
 
-        let count = max(windows.count, 1)
-        let content = CGFloat(count) * Self.tileWidth
-            + CGFloat(count - 1) * Self.tileSpacing
-            + Self.plateInset * 2
+        // The plate hugs the longest title, bounded at both ends: a stack of
+        // "New Tab" must not draw a sliver, and one VS Code workspace path must
+        // not draw a panel wider than the screen.
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        let widest = windows.reduce(CGFloat(0)) { widest, window in
+            let size = (window.displayTitle as NSString)
+                .size(withAttributes: [.font: font])
+            return max(widest, ceil(size.width))
+        }
+        let header = (("\(name) — \(windows.count) windows") as NSString)
+            .size(withAttributes: [.font: font]).width
         let screenLimit = (NSScreen.main?.visibleFrame.width ?? Self.maxWidth) - 40
-        let width = min(content, Self.maxWidth, screenLimit)
-        let height = Self.tileHeight + AppStackModel.headerHeight + Self.plateInset * 2
+        // 16 for the row's own horizontal padding, then the plate's inset.
+        let rowWidth = min(max(Self.listMinWidth, max(widest, ceil(header))),
+                           Self.maxWidth - Self.plateInset * 2 - 16)
+        model.rowWidth = rowWidth
+        let width = min(rowWidth + 16 + Self.plateInset * 2, Self.maxWidth, screenLimit)
+
+        // Bounded by `listMaxRows`, past which the list scrolls. The panel is
+        // anchored above the strip and grows upward, so an unbounded one walks
+        // off the top of the screen.
+        let rows = min(max(windows.count, 1), Self.listMaxRows)
+        let height = CGFloat(rows) * Self.listRowHeight
+            + CGFloat(max(rows - 1, 0)) * 1
+            + AppStackModel.headerHeight + 6
+            + Self.plateInset * 2
         panel.setContentSize(NSSize(width: width, height: height))
 
         // Centred over the tile, then held inside the screen. The strip is
@@ -243,34 +361,6 @@ final class AppStackPanel {
     /// Captures a window the panel is showing that has no image yet — typically
     /// one never visited this session.
     ///
-    /// Bounded by the panel being a deliberate act: it only appears after the
-    /// hover delay, so a pointer merely crossing the strip issues nothing. That
-    /// is the same reasoning the hover thumbnail's 90ms settle relies on — a
-    /// discarded capture still ran, so the cost has to be avoided rather than
-    /// thrown away.
-    private func captureIfNeeded(_ window: WindowInfo) {
-        guard model.images[window.id] == nil,
-              !pendingCaptures.contains(window.id) else { return }
-        pendingCaptures.insert(window.id)
-        // Mirrored into the model so a row can show that its image is on the
-        // way rather than standing in with an icon. The distinction matters:
-        // an icon that never becomes a thumbnail is what Screen Recording being
-        // refused looks like, and it should not be what waiting looks like too.
-        model.loading.insert(window.id)
-
-        Task { [weak self] in
-            guard let self else { return }
-            let image = await PreviewService.shared.image(
-                for: window,
-                maxSize: CGSize(width: Self.tileWidth, height: Self.tileHeight),
-                maxAge: PreviewService.switcherMaxAge
-            )
-            pendingCaptures.remove(window.id)
-            model.loading.remove(window.id)
-            guard panel.isVisible, let image else { return }
-            model.images[window.id] = image
-        }
-    }
 
     // MARK: - Peek
 
@@ -370,6 +460,7 @@ final class AppStackPanel {
         hideWork?.cancel()
         hideWork = nil
         stopWatching()
+        isPinnedOpen = false
         isOverPanel = false
         current = nil
         pendingCaptures.removeAll()
@@ -411,6 +502,16 @@ final class AppStackModel {
     var images: [CGWindowID: NSImage] = [:]
     /// Rows with a capture in flight.
     var loading: Set<CGWindowID> = []
+    /// Whether this panel may draw window contents at all. False in "Title only",
+    /// where a row is its title alone and nothing is ever captured.
+    var showsThumbnails: Bool = true
+    /// Width available to a row's text, resolved once by the panel so every row
+    /// is the same width and the plate hugs the longest title.
+    var rowWidth: CGFloat = AppStackPanel.listMinWidth
+    /// The window this list's icon would bring forward — its front window —
+    /// ticked in the list. Resolved when the list is presented rather than
+    /// observed, so the row cannot change under the pointer while it is read.
+    var currentWindowID: CGWindowID?
 
     @ObservationIgnored var onSelect: ((WindowInfo) -> Void)?
     @ObservationIgnored var onHoverPanel: ((Bool) -> Void)?
@@ -453,25 +554,31 @@ private struct AppStackContent: View {
                 .lineLimit(1)
                 .frame(height: AppStackModel.headerHeight, alignment: .leading)
 
-            // One row, scrolling sideways when it overflows.
+            // A vertical list of titles, one row per window.
             //
-            // Deliberately not wrapping to a second row: a second row pushes the
-            // first one upward as the panel grows, so the tile being reached for
-            // moves while it is being reached for. Scrolling leaves every tile
-            // where it was.
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: AppStackPanel.tileSpacing) {
+            // It was a horizontal row of thumbnail tiles, on the reasoning that
+            // a stacked application's windows routinely share a title ("New Tab"
+            // three times) so only the content tells them apart. That is true
+            // and it lost the argument anyway: a row of pictures reads as a
+            // different kind of surface from everything else the strip opens,
+            // and the titles it was trading away are what a cluster of four
+            // Finder windows is actually distinguished by. The list is the same
+            // title chip the single-window hover shows, repeated — so hovering a
+            // stack and hovering a plain tile now look like one gesture.
+            //
+            // Content is not lost, it moved: resting on a row still peeks the
+            // window at full size, which is a better answer than a 92pt
+            // thumbnail ever was.
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 1) {
                     ForEach(model.windows) { window in
-                        AppStackTileView(
+                        AppStackRowView(
                             window: window,
-                            image: model.images[window.id],
-                            isLoading: model.loading.contains(window.id),
+                            width: model.rowWidth,
+                            isCurrent: window.id == model.currentWindowID,
                             onHover: { model.onHoverWindow?(window, $0) },
                             onSelect: { model.onSelect?(window) }
                         )
-                        .onAppear {
-                            if model.images[window.id] == nil { model.onNeedsImage?(window) }
-                        }
                     }
                 }
             }
@@ -495,10 +602,15 @@ private struct AppStackContent: View {
     }
 }
 
-/// One window: its thumbnail, with the title beneath.
+/// One window: its thumbnail, with the title beneath — or, in "Title only",
+/// that title on its own in the same tile.
 ///
 /// The title is under *every* tile rather than only the hovered one, so the
 /// whole set can be read without sweeping the pointer along it.
+///
+/// The two modes are one tile with two contents, never two tiles: the frame,
+/// the padding, the corner radius and the hover ring are written once and
+/// shared, so a mode can change what is drawn inside a row and nothing else.
 ///
 /// Drawn like the window preview's thumbnail rather than the switcher's:
 /// `.fit` inside a faint plate, so the image is the window's real proportions.
@@ -506,78 +618,56 @@ private struct AppStackContent: View {
 /// be full; here a cropped 16:10 window shown 136pt wide was a horizontal slice
 /// of somebody's content, which is the opposite of what a list of near-identical
 /// windows needs.
-private struct AppStackTileView: View {
+private struct AppStackRowView: View {
     let window: WindowInfo
-    let image: NSImage?
-    /// A capture is on its way. Distinguished from having none so that waiting
-    /// and refused-permission do not look the same.
-    let isLoading: Bool
+    let width: CGFloat
+    /// This icon's front window — the one clicking it would bring forward.
+    /// Ticked the way a menu marks the current choice, and there is always
+    /// exactly one in a list, including a list of one.
+    let isCurrent: Bool
     let onHover: (Bool) -> Void
     let onSelect: () -> Void
 
     @State private var isHovering = false
 
-    private var thumbWidth: CGFloat { AppStackPanel.tileWidth - 22 }
-    private var thumbHeight: CGFloat { AppStackPanel.tileHeight - 46 }
-
     var body: some View {
         Button(action: onSelect) {
-            VStack(spacing: 6) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(.primary.opacity(0.06))
+            // The single-window hover chip's text, exactly: same size, same
+            // weight, same truncation. No icon — every window in a stack belongs
+            // to one application, and the four Finder windows in a cluster are
+            // told apart by their folder names, not by four identical icons.
+            HStack(spacing: 6) {
+                // Fixed-width whether or not it is drawn, so the titles line up
+                // and the row does not shift as focus moves between windows.
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 11)
+                    .opacity(isCurrent ? 1 : 0)
 
-                    if let image {
-                        Image(nsImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    } else if isLoading {
-                        ProgressView().controlSize(.small)
-                    } else if let icon = window.icon {
-                        // No capture and none coming — Screen Recording refused,
-                        // or the window vanished. The icon stands in rather than
-                        // the row sitting empty.
-                        Image(nsImage: icon)
-                            .resizable()
-                            .frame(width: 32, height: 32)
-                    }
-                }
-                .frame(width: thumbWidth, height: thumbHeight)
-                // Fades rather than pops as the capture arrives, exactly as the
-                // window preview does.
-                .opacity(image == nil ? 0.55 : 1)
-                .animation(.easeOut(duration: 0.12), value: image != nil)
-
-                Text(window.displayTitle.truncated(to: 30))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.primary.opacity(isHovering ? 1 : 0.7))
+                Text(window.displayTitle)
+                    .font(.system(size: 11.5,
+                                  weight: isCurrent ? .semibold : .medium))
+                    .foregroundStyle(.primary.opacity(isHovering || isCurrent ? 1 : 0.85))
                     .lineLimit(1)
-                    // Middle, not tail: two Chrome windows on the same site share
-                    // a prefix, so the tail is what tells them apart.
+                    // Middle, not tail: two windows of one application share a
+                    // prefix far more often than a suffix.
                     .truncationMode(.middle)
-                    .frame(maxWidth: .infinity)
+                Spacer(minLength: 0)
             }
-            .padding(7)
-            .frame(width: AppStackPanel.tileWidth, height: AppStackPanel.tileHeight)
-            // Selection drawn in `.primary`, not white. On the popover material
-            // every panel now uses, a white plate and a white ring are invisible
-            // in light appearance — nothing in this app supplies its own dark
-            // ground any more.
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(.primary.opacity(isHovering ? 0.10 : 0))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(.primary.opacity(isHovering ? 0.45 : 0), lineWidth: 1.5)
-            )
-            .contentShape(Rectangle())
+                .frame(width: width, height: AppStackPanel.listRowHeight,
+                       alignment: .leading)
+                .padding(.horizontal, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: AppStackPanel.listRowCornerRadius,
+                                     style: .continuous)
+                        .fill(.primary.opacity(isHovering ? 0.10 : 0))
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover {
-            isHovering = $0
-            onHover($0)
+        .onHover { hovering in
+            isHovering = hovering
+            onHover(hovering)
         }
     }
 }

@@ -38,10 +38,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         deck.onActivateWindow = { [weak self] window in self?.engine.focus(window) }
 
-        // Clicking the thumbnail is the only hover action that really switches.
-        deck.hover.onCommit = { [weak self] window in
-            self?.engine.focus(window)
-        }
 
         // Record the target the moment we ask for it, rather than waiting for the
         // window server to catch up. Without this, cycling quickly built its
@@ -106,6 +102,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // about to be swept away, and before the strip is built, because all
             // three launcher rules are about transitions rather than the present.
             self.store.updateLaunchers()
+            // The safety net. Every function that writes an arrangement labels
+            // its own change above, but the point of recording ordering at all
+            // is that we do not know which writer moved a window across a sleep
+            // — so anything unlabelled, including a writer added later, is still
+            // caught here rather than passing silently.
+            self.store.noteOrderChanges("unattributed")
         }
 
         NSWorkspace.shared.notificationCenter.addObserver(
