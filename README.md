@@ -48,6 +48,10 @@ What is missing is a way to say *"these five windows are the thing I am working 
 which applications they belong to or which desktop they sit on. That is all WindowDeck does: one
 Desktop, with logical groups instead of virtual ones.
 
+<p align="center">
+  <img src="Resources/readme-concept.png" alt="The Dock shows one icon per app; WindowDeck shows one tile per window, so one app's windows can sit in Main, Work and Study at once">
+</p>
+
 ## How it works
 
 The model is small enough to state in full, and worth reading once — most of the design follows from it.
